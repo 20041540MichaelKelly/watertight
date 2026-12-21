@@ -1,0 +1,21 @@
+name: Watertight report
+
+# Holds the write token, so it never checks out or runs PR code. It always runs from the default branch.
+on:
+  workflow_run:
+    workflows: [Watertight]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: write
+  statuses: write
+
+jobs:
+  report:
+    # Drafts are skipped and superseded runs are cancelled. Neither may count as a pass.
+    if: github.event.workflow_run.event == 'pull_request' && contains(fromJSON('["success","failure","timed_out"]'), github.event.workflow_run.conclusion)
+    runs-on: __RUNNER__
+    steps:
+      - uses: __REPORT__

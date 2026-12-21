@@ -1,0 +1,11 @@
+{
+  "name": "watertight",
+  "version": "0.1.0",
+  "description": "A pull request gate that checks whether the evidence for a change holds up, for UI and backend code alike.",
+  "type": "module",
+  "bin": { "watertight": "src/cli.mjs" },
+  "files": ["src", "templates"],
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "license": "MIT"
+}

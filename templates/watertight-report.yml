@@ -1,0 +1,49 @@
+name: Watertight report
+
+# Holds the write token, so it never checks out or runs PR code. It always runs from the default branch.
+on:
+  workflow_run:
+    workflows: [Watertight]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: write
+  statuses: write
+
+jobs:
+  report:
+    # Drafts are skipped and superseded runs are cancelled. Neither may count as a pass.
+    if: github.event.workflow_run.event == 'pull_request' && contains(fromJSON('["success","failure","timed_out"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: watertight
+          path: out
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs'), run = context.payload.workflow_run, { owner, repo } = context.repo;
+            const prs = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', head: `${run.head_repository.owner.login}:${run.head_branch}` });
+            const pr = prs.find((p) => p.head.sha === run.head_sha);
+            if (!pr) return core.notice('No open PR is at this commit any more.');
+            const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: pr.number, per_page: 100 });
+            const GATE = /^(\.watertight\/|watertight\.config\.json$|\.github\/workflows\/watertight[^/]*$)/;
+            const tampered = files.some((f) => GATE.test(f.filename) || GATE.test(f.previous_filename ?? ''));
+            const ok = run.conclusion === 'success' && !tampered;
+            const description = tampered ? 'This PR edits the gate itself. An admin has to merge it.' : ok ? 'The evidence for this change held up' : 'Not proven. See the comment for what failed';
+            await github.rest.repos.createCommitStatus({ owner, repo, sha: run.head_sha, context: 'watertight', state: ok ? 'success' : 'failure', description, target_url: run.html_url });
+            // The report was written next to PR code: treat it as text, cap it, and defuse mentions.
+            const mark = '<!-- watertight -->';
+            let text = fs.existsSync('out/report.md') ? fs.readFileSync('out/report.md', 'utf8') : `## ❔ Watertight: no report\n\nThe run ended before it could write one. [Open the log](${run.html_url}).`;
+            if (text.length > 60000) text = text.slice(0, 60000) + '\n\n…cut short.';
+            const body = `${mark}\n${tampered ? '> **This PR edits the gate itself, so its result does not count.**\n\n' : ''}${text.replace(/@(?=\w)/g, '@\u200b')}\n\n[Full run and screenshots](${run.html_url})`;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pr.number });
+            const mine = comments.find((c) => c.user?.type === 'Bot' && c.body?.startsWith(mark));
+            if (mine) await github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body });
+            else await github.rest.issues.createComment({ owner, repo, issue_number: pr.number, body });

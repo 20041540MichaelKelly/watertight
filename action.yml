@@ -1,0 +1,23 @@
+name: Watertight
+description: Checks whether the evidence for a pull request holds up.
+
+# Lives in one company repo. Every other repo runs it with `uses: OWNER/watertight@v1`,
+# so the gate is never stored in, or editable from, the repo being judged.
+inputs:
+  refactor:
+    description: "true judges the PR as a refactor: the original tests must pass on the new code"
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Prove it
+      shell: bash
+      env:
+        WATERTIGHT_REFACTOR: ${{ inputs.refactor }}
+      run: |
+        if ! git cat-file -e HEAD^1:.github/workflows/watertight.yml 2>/dev/null; then
+          echo "::notice::Watertight is not on the base branch yet, so this PR was not judged."
+          exit 0
+        fi
+        node "$GITHUB_ACTION_PATH/src/cli.mjs" run --base HEAD^1 --head HEAD --out "$RUNNER_TEMP/watertight-out"

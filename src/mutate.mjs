@@ -1,0 +1,134 @@
+// Small, language-agnostic mutation engine. It only touches lines the PR changed.
+// Strings, comments and template text are masked first so operators inside them are never mutated.
+
+const langOf = (path) => /\.py$/.test(path) ? 'py' : /\.go$/.test(path) ? 'go' : 'js';
+
+// Same-length copy of the source where non-code characters become \u0001.
+export function mask(src, lang) {
+  const o = src.split('');
+  const blank = (a, b) => { for (let k = a; k < b && k < o.length; k++) if (o[k] !== '\n') o[k] = '\u0001'; };
+  const code = (i, stop) => {
+    let depth = 0, prev = '';
+    while (i < src.length) {
+      const c = src[i], two = src.slice(i, i + 2), three = src.slice(i, i + 3);
+      if (stop && c === '{') depth++;
+      if (stop && c === '}') { if (depth === 0) return i; depth--; }
+      if (lang === 'py' ? c === '#' : two === '//') { let e = src.indexOf('\n', i); if (e < 0) e = src.length; blank(i, e); i = e; continue; }
+      if (lang !== 'py' && two === '/*') { let e = src.indexOf('*/', i + 2); e = e < 0 ? src.length : e + 2; blank(i, e); i = e; continue; }
+      if (lang === 'py' && (three === '"""' || three === "'''")) { let e = src.indexOf(three, i + 3); e = e < 0 ? src.length : e + 3; blank(i, e); i = e; prev = '"'; continue; }
+      if (c === '`' && lang === 'go') { let e = src.indexOf('`', i + 1); e = e < 0 ? src.length : e + 1; blank(i, e); i = e; prev = '"'; continue; }
+      if (c === '`' && lang === 'js') {
+        let j = i + 1, from = i;
+        while (j < src.length && src[j] !== '`') {
+          if (src[j] === '\\') { j += 2; continue; }
+          if (src[j] === '$' && src[j + 1] === '{') { blank(from, j + 2); j = code(j + 2, true); from = j; }
+          j++;
+        }
+        blank(from, j + 1); i = j + 1; prev = '"'; continue;
+      }
+      if (c === '"' || c === "'") {
+        let j = i + 1;
+        while (j < src.length && src[j] !== c && src[j] !== '\n') j += src[j] === '\\' ? 2 : 1;
+        // An apostrophe in JSX text ("don't") has no partner on the line: treat it as plain text.
+        if (src[j] !== c) { i++; continue; }
+        blank(i, j + 1); i = j + 1; prev = '"'; continue;
+      }
+      if (lang === 'js' && c === '/' && (prev === '' || /[=(,:;!&|?{}[\n]/.test(prev)) && !/[\s>]/.test(src[i + 1] ?? ' ')) {
+        let j = i + 1, cls = false;
+        while (j < src.length && src[j] !== '\n' && (cls || src[j] !== '/')) { if (src[j] === '\\') j++; else if (src[j] === '[') cls = true; else if (src[j] === ']') cls = false; j++; }
+        if (src[j] === '/') { blank(i, j + 1); i = j + 1; prev = '"'; continue; }
+      }
+      if (/\S/.test(c)) prev = c;
+      i++;
+    }
+    return i;
+  };
+  code(0, false);
+  return o.join('');
+}
+
+const SWAPS = [
+  [/===/g, '!=='], [/!==/g, '==='], [/(?<![=!<>])==(?!=)/g, '!='], [/!=(?!=)/g, '=='],
+  [/(?<=\s)<=(?=\s)/g, '<'], [/(?<=\s)>=(?=\s)/g, '>'], [/(?<=\s)<(?=\s)/g, '<='], [/(?<=\s)>(?=\s)/g, '>='],
+  [/&&/g, '||'], [/\|\|(?!=)/g, '&&'],
+  [/(?<=[\w)\]\u0001] )\+(?= )/g, '-'], [/(?<=[\w)\]\u0001] )-(?= )/g, '+'], [/(?<=[\w)\]] )\*(?= )/g, '/'], [/(?<=[\w)\]] )\/(?= )/g, '*'],
+  [/\+=/g, '-='], [/-=/g, '+='], [/\+\+/g, '--'],
+];
+const WORDS = {
+  js: [[/\btrue\b/g, 'false'], [/\bfalse\b/g, 'true']],
+  go: [[/\btrue\b/g, 'false'], [/\bfalse\b/g, 'true']],
+  py: [[/\bTrue\b/g, 'False'], [/\bFalse\b/g, 'True'], [/(?<=\s)and(?=\s)/g, 'or'], [/(?<=\s)or(?=\s)/g, 'and'], [/\bis not\b/g, 'is'], [/\bnot in\b/g, 'in']],
+};
+// Lines where a surviving mutant tells a reviewer nothing useful.
+const ARID = [/^\s*(import\b|from\s+\S+\s+import\b|export\s+(\*|\{[^}]*\})\s+from\b|package\s|using\s)/, /\b(console|logger|log|slog|logging)\.\w+\(/, /\bfmt\.Print/, /^\s*print\(/, /^\s*(export\s+)?(declare\s+)?(type|interface)\s/, /^\s*@\w+/];
+
+function matching(s, open) {
+  const pair = { '(': ')', '{': '}' }[s[open]];
+  let d = 0;
+  for (let i = open; i < s.length; i++) { if (s[i] === s[open]) d++; else if (s[i] === pair && --d === 0) return i; }
+  return -1;
+}
+
+// All candidate mutants for one line: [{line, start, end, replacement, label}] with offsets into the file.
+function mutantsForLine(text, m, off, line, lang) {
+  if (!m.replace(/\u0001/g, '').trim() || ARID.some((r) => r.test(text))) return [];
+  const out = [], add = (s, e, r, label) => out.push({ line, start: off + s, end: off + e, replacement: r, label });
+  let x;
+  if (lang === 'py') {
+    if ((x = /^(\s*(?:el)?if )(.+)(:\s*)$/.exec(m))) add(x[1].length, x[1].length + x[2].length, `not (${text.substr(x[1].length, x[2].length)})`, 'condition negated');
+    if ((x = /^(\s*return )(?!None\s*$)(.+)$/.exec(m)) && balanced(x[2])) add(x[1].length, m.length, 'None', 'return value dropped');
+  } else {
+    if ((x = /\bif\s*\(/.exec(m)) && lang === 'js') {
+      const o = x.index + x[0].length - 1, c = matching(m, o);
+      if (c > 0) add(o + 1, c, `!(${text.slice(o + 1, c)})`, 'condition negated');
+    }
+    if (lang === 'go' && (x = /^(\s*(?:\} else )?if )([^;{]+)( \{\s*)$/.exec(m))) add(x[1].length, x[1].length + x[2].length, `!(${text.substr(x[1].length, x[2].length)})`, 'condition negated');
+    if (lang === 'js') {
+      for (const a of m.matchAll(/\b(disabled|checked|hidden|required|readOnly|open|selected|aria-[a-z]+)=\{/g)) {
+        const o = a.index + a[0].length - 1, c = matching(m, o); if (c > 0) add(o + 1, c, `!(${text.slice(o + 1, c)})`, `${a[1]} flipped`);
+      }
+      for (const a of m.matchAll(/\bon[A-Z]\w*=\{/g)) {
+        const o = a.index + a[0].length - 1, c = matching(m, o); if (c > 0) add(o + 1, c, 'undefined', `${a[0].slice(0, -2)} handler removed`);
+      }
+      if ((x = /^(\s*return )(?!undefined|null)([^\s;(<][^;]*);?\s*$/.exec(m)) && balanced(x[2])) add(x[1].length, x[1].length + x[2].length, 'undefined', 'return value dropped');
+    }
+    if ((x = /^(\s*)((?:await )?[\w$.]+\(.*\));?\s*$/.exec(m)) && balanced(x[2]) && !/^(if|for|while|switch|return|func|function|super|constructor|describe|require)\b/.test(x[2])) add(x[1].length, x[1].length + x[2].length, '', 'call removed');
+  }
+  for (const [re, r] of [...SWAPS, ...WORDS[lang]]) for (const h of m.matchAll(re)) add(h.index, h.index + h[0].length, r, `${h[0]} → ${r}`);
+  for (const h of m.matchAll(/(?<![\w.$#-])\d+(?![\w.])/g)) add(h.index, h.index + h[0].length, String(+h[0] + 1), `${h[0]} → ${+h[0] + 1}`);
+  return out;
+}
+const balanced = (s) => { let d = 0; for (const c of s) { if ('([{'.includes(c)) d++; if (')]}'.includes(c) && --d < 0) return false; } return d === 0; };
+
+export function generate(path, src, changedLines) {
+  const lang = langOf(path), m = mask(src, lang);
+  const lines = src.split('\n'), ml = m.split('\n'), want = new Set(changedLines), byLine = [], ignored = [];
+  let off = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (want.has(i + 1)) {
+      const ig = /watertight-ignore-next-line\b:?\s*(.*?)(?:\*\/.*)?$/.exec(lines[i - 1] ?? '');
+      if (ig && ig[1].trim()) ignored.push({ path, line: i + 1, reason: ig[1].trim() });
+      else {
+        const ms = mutantsForLine(lines[i], ml[i], off, i + 1, lang).map((x) => ({ ...x, path }));
+        if (ms.length) byLine.push(ms);
+      }
+    }
+    off += lines[i].length + 1;
+  }
+  return { byLine, ignored };
+}
+
+export const apply = (src, x) => src.slice(0, x.start) + x.replacement + src.slice(x.end);
+
+// Breadth first: one mutant on every changed line before a second on any, so a cap never hides a whole file.
+export function pick(byLine, max) {
+  const out = [];
+  for (let round = 0; out.length < max; round++) {
+    const layer = byLine.filter((l) => l[round]).map((l) => l[round]);
+    if (!layer.length) break;
+    const room = max - out.length;
+    if (layer.length <= room) out.push(...layer);
+    else for (let i = 0; i < room; i++) out.push(layer[Math.floor((i * layer.length) / room)]);
+  }
+  return out;
+}

@@ -1,0 +1,13 @@
+{
+  "criteria": {
+    "repeat": 3,
+    "mutationScore": 0.8,
+    "maxMutants": 40,
+    "mutationMinutes": 15,
+    "commandMinutes": 10,
+    "failToPass": true,
+    "uiNeedsProbe": false
+  },
+  "always": [],
+  "projects": {}
+}
