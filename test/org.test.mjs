@@ -37,10 +37,15 @@ test('the shared action judges a merge commit using its own copy of the gate', (
   const t = (b) => `import test from 'node:test';import assert from 'node:assert/strict';import { f } from './f.js';\ntest('t', () => { ${b} });\n`;
   git(d, 'init', '-qb', 'main');
   put({ 'package.json': '{"type":"module","scripts":{"test":"node --test"}}', 'f.js': 'export const f = (n) => n;\n', 'f.test.js': t('assert.equal(f(1), 1);'), 'watertight.config.json': '{"criteria":{"repeat":1}}' });
-  const merge = (body) => { git(d, 'checkout', '-q', '-B', 'pr', 'main'); put({ 'f.js': 'export const f = (n) => (n >= 10 ? 0 : n);\n', 'f.test.js': t(body) }); git(d, 'checkout', '-q', '--detach', 'main'); git(d, 'merge', '-q', '--no-ff', 'pr', '-m', 'm'); };
-  const good = 'assert.equal(f(1), 1); assert.equal(f(9), 9); assert.equal(f(10), 0);';
+  const merge = (body) => { git(d, 'checkout', '-q', '-B', 'pr', 'main'); put({ 'f.js': 'export const f = (n) => n;\nexport const g = (n) => (n >= 10 ? 0 : n);\n', 'f.test.js': t('assert.equal(f(1), 1);'), 'g.test.js': t(body).replace('{ f }', '{ g }') }); git(d, 'checkout', '-q', '--detach', 'main'); git(d, 'merge', '-q', '--no-ff', 'pr', '-m', 'm'); };
+  const good = 'assert.equal(g(1), 1); assert.equal(g(9), 9); assert.equal(g(10), 0);';
   merge(good); assert.match(run(d).stdout, /not judged/);
   git(d, 'checkout', '-q', 'main'); put({ '.github/workflows/watertight.yml': 'name: Watertight\n' });
   merge(good); const ok = run(d); assert.equal(ok.status, 0, ok.stdout + ok.stderr); assert.ok(existsSync(join(ok.out, 'watertight-out/report.md')));
-  merge('f(10); assert.equal(f(1), 1);'); assert.equal(run(d).status, 1);
+  merge('g(10); assert.equal(g(1), 1);'); assert.equal(run(d).status, 1);
+});
+
+test('both modes read the linked issue with the same code', () => {
+  const js = (s) => s.split('- name: Read the linked issue')[1].split('script: |\n')[1].split(/\n\s*- name:/)[0].split('\n').map((l) => l.trim()).join('\n');
+  assert.equal(js(read('action.yml')), js(read('templates/watertight.yml')));
 });

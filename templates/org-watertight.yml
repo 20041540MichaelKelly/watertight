@@ -9,6 +9,7 @@ on:
 # Untrusted PR code runs here, so this workflow gets read access and no secrets.
 permissions:
   contents: read
+  issues: read
 
 concurrency:
   group: watertight-${{ github.event.pull_request.number }}-${{ github.event.action == 'labeled' && github.event.label.name != 'refactor' && github.run_id || 'gate' }}

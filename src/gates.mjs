@@ -5,7 +5,9 @@ import { changes, git, show } from './git.mjs';
 import { applyOverrides, detectProject, isSource, isTest, isUi, loadConfig, projectDirFor } from './detect.mjs';
 import { integrity } from './integrity.mjs';
 import { apply, generate, pick } from './mutate.mjs';
-import { findChrome, httpProbe, openChrome, pageProbe, withApp } from './probe.mjs';
+import { compareViews, findChrome, httpProbe, openChrome, pageProbe, withApp } from './probe.mjs';
+import { callAll, candidates, functionsIn, grid, langOf, literals, pyList, showCall, siblings } from './behaviour.mjs';
+import { parseSpec, matches } from './spec.mjs';
 import { quote, sh } from './exec.mjs';
 
 const MISSING = /Cannot find module|ERR_MODULE_NOT_FOUND|Failed to resolve import|does not provide an export|is not exported|undefined: \w|has no field or method|ImportError|ModuleNotFoundError|AttributeError: module|is not a function|is not defined/;
@@ -14,23 +16,23 @@ const tail = (s, n = 25) => s.replace(/\u001b\[[0-9;]*m/g, '').trimEnd().split('
 const venv = (root, dir) => { const bin = join(root, dir, '.venv', 'bin'); return existsSync(bin) ? { PATH: `${bin}:${process.env.PATH}` } : undefined; };
 const at = (p, cmd) => (p.dir === '.' ? cmd : `${cmd}   (in ${p.dir})`);
 
-export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', intent = 'change', outDir, log = () => {} }) {
+export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', intent = 'change', spec = null, outDir, log = () => {} }) {
   const t0 = Date.now(), head = git(repo, 'rev-parse', headRef + '^{commit}').trim();
   const base = git(repo, 'merge-base', baseRef, head).trim();
   // Criteria always come from the base branch, so a PR cannot lower its own bar.
   const cfgText = show(repo, base, 'watertight.config.json'), config = loadConfig(cfgText), C = config.criteria;
   const files = changes(repo, base, head), gates = [], notChecked = [];
-  const gate = (id, title, status, summary, extra = {}) => { gates.push({ id, title, status, summary, failures: [], ...extra }); log(`${{ pass: '✓', fail: '✗', warn: '!', none: '–', unknown: '?' }[status]} ${title}: ${summary}`); };
+  const gate = (id, title, status, summary, extra = {}) => { gates.push({ id, title, status, summary, failures: [], ...extra }); log(`${{ pass: '✓', fail: '✗', warn: '!', ask: '✋', none: '–', unknown: '?' }[status]} ${title}: ${summary}`); };
   const done = () => {
     const s = gates.map((g) => g.status);
-    const verdict = s.includes('fail') ? 'fail' : s.includes('unknown') ? 'inconclusive' : s.includes('pass') ? 'pass' : 'inconclusive';
+    const verdict = s.includes('fail') ? 'fail' : s.includes('unknown') ? 'inconclusive' : s.includes('ask') ? 'approval' : s.includes('pass') ? 'pass' : 'inconclusive';
     return { verdict, base, head, intent, configured: !!cfgText, criteria: C, files: files.map(({ path, status }) => ({ path, status })), gates, notChecked, ms: Date.now() - t0 };
   };
 
-  const found = integrity(files), bad = found.filter((f) => f.level === 'fail');
-  gate('integrity', 'Tests and CI not weakened', bad.length ? 'fail' : found.length ? 'warn' : 'pass',
+  const found = integrity(files), bad = found.filter((f) => f.level === 'fail'), asks = found.filter((f) => f.level === 'ask');
+  gate('integrity', 'Tests and CI not weakened', bad.length ? 'fail' : asks.length ? 'ask' : found.length ? 'warn' : 'pass',
     bad.length ? `${bad.length} problem${bad.length > 1 ? 's' : ''}` : found.length ? `${found.length} thing${found.length > 1 ? 's' : ''} for a person to confirm` : 'no skipped tests, suppressions or CI edits',
-    { failures: bad, warnings: found.filter((f) => f.level === 'warn') });
+    { failures: bad, asks, warnings: found.filter((f) => f.level === 'warn') });
 
   const tmp = mkdtempSync(join(tmpdir(), 'watertight-')), H = join(tmp, 'head'), B = join(tmp, 'base');
   try {
@@ -75,10 +77,32 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
     }
     gate('tests', `Tests pass ${C.repeat} times in a row`, tf.length ? 'fail' : trows.length ? 'pass' : green ? 'none' : 'unknown', tf.length ? `${tf.length} problem${tf.length > 1 ? 's' : ''}` : trows.length ? trows.map((r) => r.note).join(', ') : green ? 'no tests to run' : 'blocked by a failed install', { failures: tf, rows: trows });
 
+    // Tests written before this PR did not know what the PR would do, so they cannot have been bent to fit it.
+    await locked();
+    async function locked() {
+      const id = 'locked', title = 'Original tests still pass';
+      if (!src.length && !removedSrc.length) return gate(id, title, 'none', 'no source changed');
+      if (!green) return gate(id, title, 'unknown', 'blocked: tests must pass first');
+      const items = []; let edited = 0;
+      for (const p of projects) {
+        const old = tests.filter((f) => f.status !== 'A' && projectDirFor(f.status === 'D' ? B : H, f.path) === p.dir);
+        if (!old.length || !p.commands.test) continue;
+        edited += old.length;
+        for (const f of old) { putRaw(H, base, f.oldPath); if (f.oldPath !== f.path) rmSync(join(H, f.path), { force: true }); }
+        const r = await run(H, p.dir, p.commands.test);
+        for (const f of old) { if (f.status === 'D' || f.oldPath !== f.path) rmSync(join(H, f.oldPath), { force: true }); if (f.status !== 'D') putRaw(H, head, f.path); }
+        if (!r.ok) { const f = old.find((x) => r.out.includes(x.path.split('/').at(-1))) ?? old[0]; items.push({ path: f.path, line: f.added[0]?.line ?? 1, what: `This PR ${f.status === 'D' ? 'deleted' : 'edited'} ${old.map((x) => '`' + x.path + '`').join(', ')}. The original version fails on the new code.`, ...(f.removed.length ? { before: f.removed[0].trim(), after: f.added[0]?.text.trim() ?? '(removed)' } : {}), output: tail(r.out, 14), fix: intent === 'refactor' ? 'A refactor should pass the tests it started with.' : 'Fix the code. If the old expectation really is out of date, a person has to say so.' }); }
+      }
+      gate(id, title, !items.length ? 'pass' : intent === 'refactor' ? 'fail' : 'ask', items.length ? 'the PR changed tests that its own code breaks' : edited ? `${edited} edited test file${edited > 1 ? 's' : ''}, and the original version${edited > 1 ? 's pass' : ' passes'} too` : 'no existing test was edited', intent === 'refactor' ? { failures: items } : { asks: items });
+    }
+    // Raw bytes, so snapshots and binary fixtures survive the round trip.
+    function putRaw(root, ref, p) { mkdirSync(dirname(join(root, p)), { recursive: true }); git(root, 'checkout', '-q', ref, '--', p); git(root, 'reset', '-q', '--', p); }
+
     // 3. The tests know about this change: they must fail when only the code is taken away.
     await failToPass();
     async function failToPass() {
-      const id = 'failtopass', title = intent === 'refactor' ? 'Behaviour unchanged (refactor)' : 'New tests fail without the change';
+      const id = 'failtopass', title = 'New tests fail without the change';
+      if (intent === 'refactor') return gate(id, title, 'none', 'judged as a refactor');
       if (!C.failToPass) return gate(id, title, 'none', 'turned off in config');
       if (!src.length && !removedSrc.length) return gate(id, title, 'none', 'no source changed');
       if (!green) return gate(id, title, 'unknown', 'blocked: tests must pass first');
@@ -86,16 +110,6 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       for (const p of projects) {
         const mine = tests.filter((f) => projectDirFor(f.status === 'D' ? B : H, f.path) === p.dir), hasSrc = [...src, ...removedSrc].some((f) => projectDirFor(f.status === 'D' ? B : H, f.path) === p.dir);
         if (!hasSrc || !p.commands.test) continue;
-        const old = mine.filter((f) => f.status !== 'A');
-        // The old tests, run against the new code, show whether existing behaviour moved.
-        if (old.length) {
-          for (const f of old) { put(H, f.oldPath, show(repo, base, f.oldPath)); if (f.oldPath !== f.path) rmSync(join(H, f.path), { force: true }); }
-          const r = await run(H, p.dir, p.commands.test);
-          for (const f of old) { if (f.status === 'D' || f.oldPath !== f.path) rmSync(join(H, f.oldPath), { force: true }); if (f.status !== 'D') put(H, f.path, show(repo, head, f.path)); }
-          if (!r.ok) (intent === 'refactor' ? fails : warns).push({ path: old[0].path, line: old[0].added[0]?.line ?? 1, what: `The previous version of ${old.map((f) => '`' + f.path + '`').join(', ')} fails against the new code, so existing behaviour changed.`, output: tail(r.out, 12), fix: intent === 'refactor' ? 'A refactor should pass the tests it started with.' : 'Confirm that change is intended.' });
-          else res.push('old tests still pass');
-        }
-        if (intent === 'refactor') { if (!old.length) res.push('existing tests pass on the new code'); continue; }
         const live = mine.filter((f) => f.status !== 'D');
         if (!live.length) { warns.push({ what: `\`${p.dir}\`: code changed but no test did.`, fix: 'Fine if existing tests already pin these lines (see the next check). Otherwise add one.' }); continue; }
         const bp = existsSync(join(B, p.dir)) ? applyOverrides(detectProject(B, p.dir), config) : null;
@@ -154,39 +168,138 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       return (await sh(`node -e ${quote(js)} ${quote(join(H, p.dir))} ${quote(join(H, path))}`)).ok;
     }
 
-    // 5. The running app behaves, checked from outside.
-    await probes();
-    async function probes() {
-      const id = 'probes', title = 'Running app behaves', text = show(repo, head, 'watertight.probes.json'), prevText = show(repo, base, 'watertight.probes.json');
-      const hint = { what: `${ui.length} UI file${ui.length > 1 ? 's' : ''} changed and nothing opened the app in a browser.`, fix: 'Add a page to watertight.probes.json.' };
-      if (!text) { if (prevText) return gate(id, title, 'fail', 'the probes file was deleted', { failures: [{ what: 'watertight.probes.json was deleted.', fix: 'Restore it.' }] }); return ui.length ? gate(id, title, C.uiNeedsProbe ? 'fail' : 'warn', 'no probes set up', C.uiNeedsProbe ? { failures: [hint] } : { warnings: [hint] }) : gate(id, title, 'none', 'no probes set up'); }
+    // 5. What the code does now against what it did before. No test is involved.
+    await behaviour();
+    async function behaviour() {
+      const id = 'behaviour', title = 'Old and new code compared', rows = [];
+      const mine = src.filter((f) => langOf(f.path)); if (!mine.length) return gate(id, title, 'none', 'no source changed');
+      const listed = Object.fromEntries([['H', H], ['B', B]].map(([k, root]) => [k, git(root, 'ls-files').split('\n')])), rd = (root) => (p) => { try { return readFileSync(join(root, p), 'utf8'); } catch { return null; } };
+      let budget = 12;
+      for (const f of mine) {
+        const p = projects.find((q) => q.dir === projectDirFor(H, f.path)), lang = langOf(f.path); if (p.ready === false) continue;
+        const now = lang === 'py' ? await pyList(join(H, f.path), venv(H, p.dir)) : functionsIn(rd(H)(f.path), lang), was = f.status === 'A' ? [] : lang === 'py' ? await pyList(join(B, f.oldPath), venv(B, p.dir)) : functionsIn(rd(B)(f.oldPath) ?? '', lang);
+        for (const fn of now) {
+          const old = was.find((o) => o.name === fn.name), label = `\`${fn.name}\` in \`${f.path}\``;
+          if (old?.body === fn.body || !fn.exported || (lang === 'js' && /^[A-Z]/.test(fn.name) && /x$/.test(f.path)) || (lang === 'go' && (!fn.returns || /^(main|init)$/.test(fn.name)))) continue;
+          const skip = (why) => notChecked.push(`Old and new answers from ${label}: ${why}.`);
+          if (fn.isAsync) { skip('it is async'); continue; } if (fn.impure) { skip(fn.impure); continue; }
+          if (budget-- <= 0) { skip('the limit is 12 functions per PR'); continue; }
+          const comparable = old && old.params.length <= fn.params.length && old.params.every((x, i) => x.type === fn.params[i].type), ps = comparable && lang !== 'go' ? old.params : fn.params;
+          const lits = literals(fn.body, old?.body), lists = ps.map((x) => candidates(x.type, lits, lang)), odd = ps.find((_, i) => !lists[i]);
+          if (odd) { skip(`it takes ${odd.type === 'unsupported' ? 'an argument' : '`' + odd.type + '`'} this tool cannot make up`); continue; }
+          const calls = grid(lists).map((args) => ({ name: fn.name, args })), go = (root, path, list) => callAll({ root, dir: p.dir, path, calls, env: venv(root, p.dir), goFiles: lang === 'go' ? siblings(list, rd(root), path) : [] });
+          const a = await go(H, f.path, listed.H); if (!a.ok) { skip(a.why); continue; }
+          // Put calls near the constants in the code first: that is where mistakes live.
+          const near = (c) => (c.args.some((v) => lits.nums.includes(v)) ? 0 : 1), size = (c) => c.args.reduce((n, v) => n + (typeof v === 'number' ? Math.abs(v) + (v < 0 ? 1e9 : 0) : 0), 0);
+          const order = calls.map((_, i) => i).sort((x, y) => near(calls[x]) - near(calls[y]) || size(calls[x]) - size(calls[y])), sample = (is, b) => is.slice(0, 5).map((i) => ({ call: showCall(fn.name, calls[i].args), before: b?.[i], after: a.out[i] }));
+          if (!old) { rows.push({ path: f.path, name: fn.name, kind: 'new', samples: sample(order), total: calls.length }); continue; }
+          if (!comparable || (lang === 'go' && old.params.length !== fn.params.length)) { rows.push({ path: f.path, name: fn.name, kind: 'signature', samples: sample(order), total: calls.length }); continue; }
+          if (lang !== 'go') { const bp = applyOverrides(detectProject(B, p.dir), config), ins = await install(B, bp); if (ins && !ins.ok) { skip('the base branch does not install'); continue; } }
+          const b = await go(B, f.oldPath, listed.B); if (!b.ok) { skip(`on the base branch, ${b.why}`); continue; }
+          const diff = order.filter((i) => a.out[i] !== b.out[i]);
+          rows.push({ path: f.path, line: f.added[0]?.line, name: fn.name, kind: diff.length ? 'changed' : 'same', samples: sample(diff, b.out), differ: diff.length, total: calls.length });
+        }
+      }
+      const ch = rows.filter((x) => x.kind === 'changed'), fresh = rows.filter((x) => x.kind === 'new' || x.kind === 'signature');
+      if (!rows.length) return gate(id, title, 'none', 'no changed function could be called on its own');
+      const items = ch.map((x) => ({ path: x.path, line: x.line, what: `\`${x.name}\` gives a different answer for ${x.differ} of ${x.total} inputs.`, table: x.samples, fix: intent === 'refactor' ? 'A refactor should not change any answer.' : 'Check that each of these is what was asked for.' }));
+      const status = !ch.length ? 'pass' : intent === 'refactor' ? 'fail' : config.existingBehaviour === 'show' ? 'warn' : 'ask';
+      gate(id, title, status, ch.length ? `${ch.length} existing function${ch.length > 1 ? 's' : ''} answer${ch.length > 1 ? '' : 's'} differently` : [rows.length - fresh.length && `${rows.length - fresh.length} rewritten, same answers`, fresh.length && `${fresh.length} new`].filter(Boolean).join(', '), { [status === 'fail' ? 'failures' : status === 'ask' ? 'asks' : 'warnings']: items, fresh });
+    }
+
+    // 6. The running app: probes, and before and after pictures of every page.
+    const wanted = parseSpec(spec?.text), specPages = wanted.filter((w) => w.kind === 'page'), specResults = [];
+    await app();
+    async function app() {
+      const id = 'probes', title = 'Running app behaves', vtitle = 'Screens compared', text = show(repo, head, 'watertight.probes.json'), prevText = show(repo, base, 'watertight.probes.json');
+      if (!text && prevText) return gate(id, title, 'fail', 'the probes file was deleted', { failures: [{ what: 'watertight.probes.json was deleted.', fix: 'Restore it.' }] });
+      let cfg, auto = false;
+      if (text) { try { cfg = JSON.parse(text); } catch (e) { return gate(id, title, 'fail', 'watertight.probes.json is not valid JSON', { failures: [{ what: e.message, fix: 'Fix the JSON.' }] }); } }
+      else if (ui.length || specPages.length) { cfg = autoApp(); auto = !!cfg; }
+      if (!cfg) {
+        const hint = { what: `${ui.length} UI file${ui.length > 1 ? 's' : ''} changed and nothing opened the app in a browser.`, fix: 'Add a page to watertight.probes.json.' };
+        return ui.length ? gate(id, title, C.uiNeedsProbe ? 'fail' : 'warn', 'no way to start the app is set up', C.uiNeedsProbe ? { failures: [hint] } : { warnings: [hint] }) : gate(id, title, 'none', 'no probes set up');
+      }
       if (!src.length && !ui.length && !removedSrc.length) return gate(id, title, 'none', 'no app code changed');
-      let cfg; try { cfg = JSON.parse(text); } catch (e) { return gate(id, title, 'fail', 'watertight.probes.json is not valid JSON', { failures: [{ what: e.message, fix: 'Fix the JSON.' }] }); }
       if (projects.some((p) => p.ready === false)) return gate(id, title, 'unknown', 'blocked by a failed install');
       const prev = prevText ? JSON.parse(prevText) : {}, key = JSON.stringify, all = (c) => [...(c.requests ?? []).map((x) => ({ t: 'http', x })), ...(c.pages ?? []).map((x) => ({ t: 'page', x }))];
-      const old = new Set(all(prev).map(key)), now = all(cfg), nowSet = new Set(now.map(key)), dropped = [...old].filter((k) => !nowSet.has(k));
-      const warnings = dropped.map((k) => ({ path: 'watertight.probes.json', line: 1, what: `Probe removed or edited: ${JSON.parse(k).x.name ?? JSON.parse(k).x.path}`, fix: 'Confirm the app is meant to behave differently here.' }));
-      if (now.some((n) => n.t === 'page') && !findChrome()) return gate(id, title, 'unknown', 'Chrome not found on this machine', { warnings });
-      const pd = applyOverrides(detectProject(H, cfg.dir ?? '.'), config), exec = async (root, list, shots) => withApp(cfg, root, async () => {
-        const chrome = list.some((n) => n.t === 'page') ? await openChrome() : null, out = [];
-        try { let i = 0; for (const n of list) out.push(n.t === 'http' ? await httpProbe(cfg.url, n.x) : await pageProbe(chrome, cfg.url, n.x, shots ? join(shots, `page-${++i}.png`) : null)); } finally { chrome?.close(); }
+      const old = new Set(all(prev).map(key)), now = all(cfg), nowSet = new Set(now.map(key));
+      const dropped = [...old].filter((k) => !nowSet.has(k)).map((k) => ({ path: 'watertight.probes.json', line: 1, what: `Existing probe removed or edited: **${JSON.parse(k).x.name ?? JSON.parse(k).x.path}**`, fix: 'Confirm the app is meant to behave differently here.' }));
+      for (const w of specPages) now.push({ t: 'page', spec: w, x: { name: w.text, path: w.path, ...(w.not ? { rejectText: w.expect } : { expectText: w.expect }) } });
+      if (now.some((n) => n.t === 'page') && !findChrome()) { if (!auto) return gate(id, title, 'unknown', 'Chrome not found on this machine', { asks: dropped }); notChecked.push('What the UI looks like: Chrome was not found on this machine.'); return gate(id, title, 'warn', 'Chrome not found on this machine'); }
+      const pd = applyOverrides(detectProject(H, cfg.dir ?? '.'), config), exec = (root, twice) => withApp(cfg, root, async () => {
+        const chrome = now.some((n) => n.t === 'page') ? await openChrome() : null, out = [];
+        try { for (const n of now) out.push(n.t === 'http' ? await httpProbe(cfg.url, n.x) : await pageProbe(chrome, cfg.url, n.x, { twice })); } finally { chrome?.close(); }
         return out;
       });
       const hi = await install(H, pd); if (hi && !hi.ok) return gate(id, title, 'fail', 'the app does not install', { failures: [{ what: 'Install failed.', output: tail(hi.out) }] });
-      if (outDir) mkdirSync(outDir, { recursive: true });
-      const r = await exec(H, now, outDir);
-      if (!r.started) return gate(id, title, 'fail', 'the app did not start', { failures: [{ what: `\`${cfg.start}\` did not serve ${cfg.url}`, output: tail(r.log), fix: 'Start it locally with the same command.' }], warnings });
-      const failures = r.results.filter((x) => !x.ok).map((x) => ({ what: `**${x.name}**: ${x.problems[0]}`, output: x.problems.slice(1).join('\n') || undefined, fix: 'Reproduce it with the app running locally.' }));
+      const r = await exec(H, true);
+      if (!r.started) { const f = { what: `\`${cfg.start}\` did not serve ${cfg.url}`, output: tail(r.log), fix: auto ? 'Tell Watertight how to start the app in watertight.probes.json.' : 'Start it locally with the same command.' }; return gate(id, title, auto ? 'warn' : 'fail', 'the app did not start', auto ? { warnings: [f] } : { failures: [f] }); }
+      const bd = existsSync(join(B, cfg.dir ?? '.')) ? applyOverrides(detectProject(B, cfg.dir ?? '.'), config) : null, bi = bd && await install(B, bd);
+      const b = !bd || (bi && !bi.ok) ? { started: false } : await exec(B, false);
+      now.forEach((n, i) => { if (n.spec) specResults.push({ w: n.spec, ok: r.results[i].ok, why: r.results[i].problems.join('; ') }); });
+      const issues = r.results.filter((x, i) => !x.ok && !now[i].spec).map((x) => ({ what: `**${x.name}**: ${x.problems[0]}`, output: x.problems.slice(1).join('\n') || undefined, fix: 'Reproduce it with the app running locally.' })), failures = auto ? [] : issues, warnings = auto ? issues : [];
       // New probes get the same treatment as new tests: they have to fail on the old code.
-      const fresh = now.filter((n) => !old.has(key(n)) && !n.x.alreadyTrue); let fresher = '';
+      const fresh = now.map((n, i) => i).filter((i) => !auto && !now[i].spec && !old.has(key(now[i])) && !now[i].x.alreadyTrue); let fresher = '';
       if (fresh.length && !failures.length && intent !== 'refactor') {
-        const bd = existsSync(join(B, cfg.dir ?? '.')) ? applyOverrides(detectProject(B, cfg.dir ?? '.'), config) : null, bi = bd && await install(B, bd);
-        const b = bi && !bi.ok ? { started: false } : await exec(B, fresh, null);
-        if (b.started) { for (const x of b.results.filter((y) => y.ok)) failures.push({ path: 'watertight.probes.json', line: 1, what: `**${x.name}** also passes on the old code, so it does not test this change.`, fix: 'Check for something new, or mark it `"alreadyTrue": true` if it guards existing behaviour.' }); fresher = `, ${b.results.filter((y) => !y.ok).length} of ${fresh.length} new ones fail on the old code`; }
+        if (b.started) { for (const i of fresh.filter((k) => b.results[k].ok)) failures.push({ path: 'watertight.probes.json', line: 1, what: `**${b.results[i].name}** also passes on the old code, so it does not test this change.`, fix: 'Check for something new, or mark it `"alreadyTrue": true` if it guards existing behaviour.' }); fresher = `, ${fresh.filter((k) => !b.results[k].ok).length} of ${fresh.length} new ones fail on the old code`; }
         else notChecked.push('Whether new probes fail on the old code: the base branch app did not start.');
       }
-      const missing = ui.length && !now.some((n) => n.t === 'page'); if (missing) warnings.push(hint);
-      gate(id, title, failures.length ? 'fail' : warnings.length ? 'warn' : 'pass', `${r.results.filter((x) => x.ok).length} of ${r.results.length} probes passed${fresher}`, { failures, warnings, rows: r.results.map((x) => ({ label: x.name, ok: x.ok })) });
+      const mineOnly = r.results.filter((_, i) => !now[i].spec);
+      gate(id, title, failures.length ? 'fail' : dropped.length ? 'ask' : warnings.length ? 'warn' : 'pass', auto ? (warnings.length ? 'the page opened with errors' : 'the home page opened with no errors') : `${mineOnly.filter((x) => x.ok).length} of ${mineOnly.length} probes passed${fresher}`, { failures, asks: dropped, warnings, rows: mineOnly.map((x) => ({ label: x.name, ok: x.ok })) });
+
+      const pages = now.map((n, i) => i).filter((i) => now[i].t === 'page' && !now[i].spec && r.results[i].view); if (!pages.length) return;
+      if (!b.started) { notChecked.push('Before and after pictures: the base branch app did not start.'); return gate('visual', vtitle, 'warn', 'the old version did not start, so there is no before picture'); }
+      if (outDir) mkdirSync(outDir, { recursive: true });
+      const chrome = await openChrome(), shots = [];
+      try {
+        for (const i of pages) {
+          const A = r.results[i].view, Z = b.results[i].view; if (!Z) continue;
+          const c = await compareViews(chrome, Z.png, A.png), shaky = A.again && (await compareViews(chrome, A.png, A.again)).changed > 0, minus = less(Z.lines, A.lines), plus = less(A.lines, Z.lines);
+          const s = { name: r.results[i].name, path: now[i].x.path, width: A.width, changed: c.changed > 0, percent: c.percent, shaky, existed: Z.existed, added: plus, removed: minus };
+          if (s.changed && outDir) { s.image = `screen-${shots.length + 1}.png`; writeFileSync(join(outDir, s.image), Buffer.from(c.png, 'base64')); }
+          shots.push(s);
+        }
+      } finally { chrome.close(); }
+      const diff = shots.filter((s) => s.changed && !(s.shaky && !s.added.length && !s.removed.length)), oldOnes = diff.filter((s) => s.existed);
+      for (const s of shots.filter((x) => x.shaky)) notChecked.push(`**${s.name}** looks different each time it loads, so its picture may show changes this PR did not make.`);
+      const item = (s) => ({ what: `**${s.name}** (${s.width}px wide) ${s.existed ? 'looks different' : 'is new'}.`, screen: s, fix: intent === 'refactor' ? 'A refactor should not change what people see.' : 'Check the picture against what was asked for.' });
+      if (!diff.length) return gate('visual', vtitle, ui.length ? 'warn' : 'pass', `${shots.length} screen${shots.length > 1 ? 's' : ''}, no visible change`, ui.length ? { warnings: [{ what: 'UI code changed, but none of the screens checked look different.', fix: 'Add the page or state this PR changes to watertight.probes.json.' }] } : {});
+      const status = !oldOnes.length ? 'pass' : intent === 'refactor' ? 'fail' : config.existingBehaviour === 'show' ? 'warn' : 'ask';
+      gate('visual', vtitle, status, `${diff.length} of ${shots.length} screens look different`, { [status === 'fail' ? 'failures' : status === 'ask' ? 'asks' : 'warnings']: diff.map(item) });
+    }
+    function less(a, b) { const n = new Map(); for (const x of b) n.set(x, (n.get(x) ?? 0) + 1); return a.filter((x) => { const k = n.get(x) ?? 0; if (k) n.set(x, k - 1); return !k; }).slice(0, 12); }
+    // With no probes file, open the home page of a Vite or Next.js app on desktop and phone.
+    function autoApp() {
+      for (const d of [...new Set(ui.map((f) => projectDirFor(H, f.path)))]) {
+        if (d === null || !existsSync(join(H, d, 'package.json'))) continue;
+        const pkg = JSON.parse(readFileSync(join(H, d, 'package.json'), 'utf8')), deps = { ...pkg.dependencies, ...pkg.devDependencies }, url = 'http://127.0.0.1:41790';
+        const start = deps.next ? 'npx --no-install next dev -p 41790 -H 127.0.0.1' : deps.vite ? 'npx --no-install vite --port 41790 --strictPort --host 127.0.0.1' : null;
+        if (start) return { dir: d, start, url, startSeconds: 90, pages: [{ name: 'Home page', path: '/' }, { name: 'Home page on a phone', path: '/', width: 390 }] };
+      }
+      return null;
+    }
+
+    // 7. Examples written by whoever asked for the change, before the code existed.
+    await examples();
+    async function examples() {
+      const id = 'spec', title = "Matches the issue's examples", from = spec?.source ? `${spec.source}${spec.author ? ` by ${spec.author}` : ''}` : 'the examples file';
+      if (!src.length && !ui.length && !wanted.length) return gate(id, title, 'none', 'no source changed');
+      if (!wanted.length) { notChecked.push('Whether this is what was asked for. Nothing outside this PR gives an example of the right answer.'); return config.requireExamples ? gate(id, title, 'fail', 'no examples found', { failures: [{ what: 'This repo needs every PR to link an issue with examples of the right answer.', fix: 'Add a `watertight` code block to the issue, and link it with "Closes #12".' }] }) : gate(id, title, 'none', 'no linked issue gives any'); }
+      const sourceFiles = git(H, 'ls-files').split('\n').filter(isSource), failures = [], blocked = []; let ok = 0;
+      for (const w of wanted.filter((x) => x.kind === 'bad')) blocked.push({ what: `Could not read this example: \`${w.text}\``, fix: 'Use `Name(1, true) = 2` or `page / shows "text"`.' });
+      for (const w of wanted.filter((x) => x.kind === 'call')) {
+        const homes = [];
+        for (const f of sourceFiles.filter((x) => !w.path || x === w.path)) { const lang = langOf(f); if (!lang) continue; const t = readFileSync(join(H, f), 'utf8'); if (!t.includes(w.name)) continue; const fn = (lang === 'py' ? await pyList(join(H, f)) : functionsIn(t, lang)).find((x) => x.name === w.name && x.exported); if (fn) homes.push(f); }
+        if (homes.length !== 1) { (homes.length ? blocked : failures).push({ what: homes.length ? `\`${w.name}\` exists in ${homes.length} files.` : `\`${w.text}\`: there is no function called \`${w.name}\`.`, fix: homes.length ? 'Put the path in front, like `api/discount.go: Discount(1) = 1`.' : 'Export a function with that name, or correct the issue.' }); continue; }
+        const f = homes[0], d = projectDirFor(H, f) ?? '.', lang = langOf(f), res = await callAll({ root: H, dir: d, path: f, calls: [{ name: w.name, args: w.args }], env: venv(H, d), goFiles: lang === 'go' ? siblings(sourceFiles, (x) => readFileSync(join(H, x), 'utf8'), f) : [] });
+        if (!res.ok) blocked.push({ path: f, line: 1, what: `\`${w.text}\` could not be run: ${res.why}.`, fix: 'Check this one with a probe instead.' });
+        else if (matches(res.out[0], w.want)) ok++;
+        else failures.push({ path: f, line: files.find((x) => x.path === f)?.added[0]?.line ?? 1, what: `The issue says \`${w.text}\`, but the code gives \`${res.out[0]}\`.`, fix: 'Fix the code. The example was written before it.' });
+      }
+      for (const { w, ok: good, why } of specResults) good ? ok++ : failures.push({ what: `The issue says \`${w.text}\`: ${why}`, fix: 'Fix the page.' });
+      if (specPages.length && !specResults.length) blocked.push({ what: 'The issue has page examples, but the app was not opened.', fix: 'Set up watertight.probes.json.' });
+      gate(id, title, failures.length ? 'fail' : blocked.length ? 'unknown' : 'pass', `${ok} of ${wanted.length} from ${from}${spec?.author && spec.author === spec.prAuthor ? ' (who also opened this PR)' : ''}`, { failures: [...failures, ...(failures.length ? blocked : [])], warnings: failures.length ? [] : blocked });
     }
     if (orphan) gate('coverage', 'All changed code is checkable', 'unknown', `${orphan} changed source file${orphan > 1 ? 's' : ''} outside any project`);
   } finally {

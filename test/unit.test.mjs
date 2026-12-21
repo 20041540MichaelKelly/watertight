@@ -67,7 +67,7 @@ test('integrity', () => {
   assert.deepEqual(lv(file('watertight.config.json')), ['fail']);
   assert.deepEqual(lv(file('.github/workflows/ci.yml')), ['warn']);
   assert.deepEqual(lv(file('a.ts', ['// @ts-ignore'])), ['warn']);
-  assert.deepEqual(lv(file('a.test.js', ['x'], { removed: ['expect(a).toBe(1)'] })), ['warn']);
+  assert.deepEqual(lv(file('a.test.js', ['x'], { removed: ['expect(a).toBe(1)'] })), ['ask']);
   assert.deepEqual(lv(file('a.js', ['list.only(x)', 'items.skip(2)'])), []);
 });
 test('config typos are errors, not silent defaults', () => {

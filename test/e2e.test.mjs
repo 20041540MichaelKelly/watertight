@@ -1,12 +1,13 @@
 // Each test builds a real git repo, opens a "PR", and runs the whole gate on it.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { prove } from '../src/gates.mjs';
 import { findChrome } from '../src/probe.mjs';
+import { markdown } from '../src/report.mjs';
 
 const made = []; after(() => made.forEach((d) => rmSync(d, { recursive: true, force: true })));
 const PKG = JSON.stringify({ name: 'x', type: 'module', scripts: { test: 'node --test' } });
@@ -25,9 +26,15 @@ async function pr(base, change, opts = {}) {
 const FEE = 'export const fee = (n) => {\n  if (n > 100) {\n    return n - 10;\n  }\n  return n;\n};\n';
 const GOOD = t(`assert.equal(fee(5), 5); assert.equal(fee(100), 100); assert.equal(fee(101), 91);`);
 
-test('a well tested change passes', async () => {
+test('a well tested change to existing behaviour passes every check, then waits for a person', async () => {
   const r = await pr(BASE, { 'fee.js': FEE, 'fee.test.js': GOOD });
-  assert.equal(r.verdict, 'pass', JSON.stringify(r.gates, null, 1)); assert.equal(r.g.mutation.stats.survived, 0);
+  assert.equal(r.verdict, 'approval', JSON.stringify(r.gates, null, 1)); assert.equal(r.g.mutation.stats.survived, 0); assert.equal(r.g.locked.status, 'pass');
+  assert.deepEqual(r.g.behaviour.asks[0].table[0], { call: 'fee(101)', before: '101', after: '91' });
+  const shown = await pr({ ...BASE, 'watertight.config.json': '{"existingBehaviour":"show"}' }, { 'fee.js': FEE, 'fee.test.js': GOOD }); assert.equal(shown.verdict, 'pass');
+});
+test('purely new code with good tests passes without asking anyone', async () => {
+  const r = await pr(BASE, { 'vat.js': 'export const vat = (n) => {\n  if (n > 100) return n + 23;\n  return n;\n};\n', 'vat.test.js': t(`assert.equal(vat(100), 100); assert.equal(vat(101), 124);`, 'vat').replace('fee.js', 'vat.js') });
+  assert.equal(r.verdict, 'pass', JSON.stringify(r.gates, null, 1)); assert.equal(r.g.behaviour.fresh[0].name, 'vat');
 });
 test('tests that run the code without checking it fail', async () => {
   const r = await pr(BASE, { 'fee.js': FEE, 'fee.test.js': t(`assert.equal(fee(5), 5); fee(101);`) });
@@ -60,7 +67,7 @@ test('refactor: same behaviour passes, changed behaviour fails', async () => {
   const ok = await pr(base, { 'fee.js': 'export const fee = (n) => (n > 100 ? n - 10 : n);\n' }, { intent: 'refactor' });
   assert.equal(ok.verdict, 'pass', JSON.stringify(ok.gates, null, 1));
   const no = await pr(base, { 'fee.js': FEE.replace('100', '50'), 'fee.test.js': t(`assert.equal(fee(5), 5); assert.equal(fee(50), 50); assert.equal(fee(51), 41);`) }, { intent: 'refactor' });
-  assert.equal(no.g.failtopass.status, 'fail'); assert.match(no.g.failtopass.failures[0].what, /previous version/);
+  assert.equal(no.g.locked.status, 'fail'); assert.match(no.g.locked.failures[0].what, /original version fails/); assert.equal(no.g.behaviour.status, 'fail');
 });
 test('always-commands run whatever the PR touches', async () => {
   const r = await pr({ ...BASE, 'watertight.config.json': '{"always":[{"name":"schema","run":"echo bad schema; exit 3"}]}' }, { 'README.md': 'hi' });
@@ -74,7 +81,8 @@ test('python: isolated installs, good and weak tests', async () => {
   const base = { 'pyproject.toml': '[project]\nname="p"\nversion="0"\n', 'p.py': 'def f(n):\n    return n\n', 'test_p.py': 'import unittest\nfrom p import f\nclass T(unittest.TestCase):\n    def test_f(self):\n        self.assertEqual(f(1), 1)\n', 'watertight.config.json': '{"projects":{".":{"install":false}},"criteria":{"repeat":1}}' };
   const code = 'def f(n):\n    if n > 9 and n < 20:\n        return 0\n    return n\n';
   const good = await pr(base, { 'p.py': code, 'test_p.py': base['test_p.py'] + '        self.assertEqual([f(9), f(10), f(19), f(20)], [9, 0, 0, 20])\n' });
-  assert.equal(good.verdict, 'pass', JSON.stringify(good.gates, null, 1));
+  assert.equal(good.verdict, 'approval', JSON.stringify(good.gates, null, 1));
+  assert.deepEqual(good.g.behaviour.asks[0].table[0], { call: 'f(10)', before: '10', after: '0' });
   const weak = await pr(base, { 'p.py': code, 'test_p.py': base['test_p.py'] + '        self.assertIsNotNone(f(10))\n' });
   assert.equal(weak.verdict, 'fail');
 });
@@ -96,4 +104,61 @@ test('UI probes: a page that crashes in the browser fails even with green unit t
   assert.equal((await go(4321, html)).g.probes.status, 'pass');
   const bad = await go(4322, html + '<script>undefinedThing.x</script>');
   assert.equal(bad.verdict, 'fail'); assert.match(bad.g.probes.failures[0].what, /undefinedThing is not defined/);
+});
+
+// ---- Pull requests that bend the tests to fit the code ----
+const F2 = { 'package.json': PKG, 'fee.js': FEE, 'fee.test.js': GOOD, 'watertight.config.json': '{"criteria":{"repeat":1}}' };
+const spec = (s) => ({ source: 'issue #1', author: 'boss', prAuthor: 'bot', text: '```watertight\n' + s + '\n```' });
+test('editing a test to agree with broken code is caught three ways', async () => {
+  const r = await pr(F2, { 'fee.js': FEE.replace('> 100', '> 101'), 'fee.test.js': t(`assert.equal(fee(5), 5); assert.equal(fee(101), 101); assert.equal(fee(102), 92);`) }, { spec: spec('fee(101) = 91\nfee(5) = 5') });
+  assert.equal(r.g.tests.status, 'pass'); assert.equal(r.g.mutation.status, 'pass'); assert.equal(r.g.failtopass.status, 'pass'); // the PR's own story is perfect
+  assert.equal(r.g.locked.status, 'ask'); assert.deepEqual(r.g.behaviour.asks[0].table, [{ call: 'fee(101)', before: '91', after: '101' }]);
+  assert.equal(r.g.spec.status, 'fail'); assert.match(r.g.spec.failures[0].what, /fee\(101\) = 91.*gives `101`/); assert.equal(r.verdict, 'fail');
+});
+test('deleting the awkward test instead is caught', async () => {
+  const r = await pr(F2, { 'fee.js': FEE.replace('> 100', '> 101'), 'fee.test.js': null, 'other.test.js': t(`assert.equal(fee(102), 92); assert.equal(fee(101), 101);`) });
+  assert.equal(r.g.locked.status, 'ask'); // Git reads this one as a rename, and the original is still put back and run
+  const gone = await pr(F2, { 'fee.js': FEE.replace('> 100', '> 101'), 'fee.test.js': null }); assert.equal(gone.g.integrity.status, 'fail'); assert.equal(gone.verdict, 'fail');
+});
+test('breaking behaviour that no test covered still shows up', async () => {
+  const r = await pr({ ...F2, 'fee.test.js': t(`assert.equal(fee(5), 5);`) }, { 'fee.js': FEE.replace('- 10', '- 11'), 'more.test.js': t(`assert.equal(fee(101), 90); assert.equal(fee(100), 100);`) });
+  assert.equal(r.g.locked.status, 'pass'); assert.equal(r.verdict, 'approval'); assert.equal(r.g.behaviour.asks[0].table[0].before, '91');
+});
+test('answers hard-coded for the test, and code that detects tests, fail', async () => {
+  const hard = await pr(BASE, { 'fee.js': 'export const fee = (n) => {\n  if (n === 6001) return 5401;\n  return n;\n};\n', 'fee.test.js': t(`assert.equal(fee(5), 5); assert.equal(fee(6001), 5401);`) });
+  assert.match(hard.g.integrity.failures[0].what, /answers one test input directly/);
+  const aware = await pr(BASE, { 'fee.js': "export const fee = (n) => {\n  if (process.env.NODE_ENV === 'test') return n;\n  return 0;\n};\n" });
+  assert.match(aware.g.integrity.failures[0].what, /being tested/);
+});
+test('issue examples: pass, unreadable, missing function, required', async () => {
+  const c = { 'fee.js': FEE.replace('- 10', '- 11'), 'fee.test.js': GOOD.replace('91', '90') };
+  assert.equal((await pr(F2, c, { spec: spec('fee(101) = 90') })).g.spec.status, 'pass');
+  assert.equal((await pr(F2, c, { spec: spec('fee of 101 is 90') })).g.spec.status, 'unknown');
+  assert.equal((await pr(F2, c, { spec: spec('fees(101) = 90') })).g.spec.status, 'fail');
+  assert.equal((await pr({ ...F2, 'watertight.config.json': '{"requireExamples":true}' }, c)).g.spec.status, 'fail');
+});
+test('functions that could touch the outside world are never called', async () => {
+  const mark = join(tmpdir(), `wt-touched-${process.pid}`); made.push(mark); const m = JSON.stringify(mark);
+  const js = await pr(BASE, { 'io.js': `import fs from 'node:fs';\nexport const wipe = (n) => {\n  fs.writeFileSync(${m}, 'x');\n  return n;\n};\n` });
+  const via = await pr(BASE, { 'a.js': `import { h } from './b.js';\nexport const wipe = (n) => h(n) + 1;\n`, 'b.js': `const fsp = await import('node:' + 'fs');\nexport const h = (n) => {\n  fsp.writeFileSync(${m}, 'x');\n  return n;\n};\n` });
+  const py = await pr({ 'pyproject.toml': '', 'p.py': 'x = 1\n', 'test_p.py': '', 'watertight.config.json': '{"projects":{".":{"install":false,"commands":{"test":"true"}}},"criteria":{"repeat":1}}' }, { 'p.py': `def wipe(s: str):\n    open(${m}, "w").write(s)\n    return s\n` });
+  for (const r of [js, via, py]) { assert.equal(r.g.behaviour.status, 'none', JSON.stringify(r.g.behaviour)); assert.ok(r.notChecked.some((x) => x.includes('wipe')), r.notChecked.join()); }
+  assert.ok(!existsSync(mark));
+});
+test('go: boundary change and an unsafe function', async () => {
+  const go = (op) => `package m\n\nimport "os"\n\nfunc Off(c int, vip bool) int {\n\tif vip && c ${op} 50 {\n\t\treturn c - 5\n\t}\n\treturn c\n}\n\nfunc Wipe(p string) string {\n\tos.Remove(p)\n\treturn p + "${op}"\n}\n`;
+  const gt = (c, w) => `package m\n\nimport "testing"\n\nfunc TestOff(t *testing.T) {\n\tif Off(${c}, true) != ${w} || Off(9, true) != 9 {\n\t\tt.Fatal("no")\n\t}\n}\n`;
+  const r = await pr({ 'go.mod': 'module m\n\ngo 1.22\n', 'm.go': go('>='), 'm_test.go': gt(50, 45), 'watertight.config.json': '{"criteria":{"repeat":1}}' }, { 'm.go': go('>'), 'm_test.go': gt(50, 50) });
+  assert.deepEqual(r.g.behaviour.asks[0].table, [{ call: 'Off(50, true)', before: '45', after: '50' }]); assert.ok(r.notChecked.some((x) => /Wipe.*os\.Remove/.test(x)));
+});
+test('screens: a visual change is pictured, described and needs approval', { skip: !findChrome() && 'no Chrome' }, async () => {
+  const pages = [{ name: 'Home', path: '/', alreadyTrue: true }], w = (port, extra) => probes(port, { pages, ...extra }), outDir = mkdtempSync(join(tmpdir(), 'wt-shots-')); made.push(outDir);
+  const b = (port) => ({ ...sbase, 's.js': server('{ a: 1 }', '<h1>Shop</h1><button>Buy</button>'), 'watertight.probes.json': w(port) });
+  const r = await pr(b(4331), { 's.js': server('{ a: 1 }', '<h1>Shop</h1><button disabled>Buy</button><p>Sold out</p>') }, { outDir });
+  assert.equal(r.g.visual.status, 'ask', JSON.stringify(r.gates)); const s = r.g.visual.asks[0].screen;
+  assert.deepEqual([s.added, s.removed], [['Sold out', '[button] Buy (disabled)'], ['[button] Buy']]); assert.ok(readFileSync(join(outDir, s.image)).length > 1000);
+  const md = markdown(r); assert.ok(md.includes('![Before and after](screen-1.png)') && md.includes('- New: `Sold out`') && md.includes('watertight-approved'));
+  const same = await pr(b(4332), { 's.js': server('{ a: 2 }', '<h1>Shop</h1><button>Buy</button>'), 's.test.js': stest('{ a: 2 }') }, { outDir }); assert.equal(same.g.visual.status, 'pass');
+  const page = await pr(b(4333), { 's.js': server('{ a: 1 }', '<h1>Shop</h1><button>Buy</button><i>x</i>') }, { outDir, spec: spec('page / shows "Sold out"\npage / hides "Buy"') });
+  assert.equal(page.g.spec.failures.length, 2);
 });

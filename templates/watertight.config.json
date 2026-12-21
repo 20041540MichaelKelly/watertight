@@ -1,4 +1,7 @@
 {
+  "existingBehaviour": "approve",
+  "requireExamples": false,
+  "selfApprove": false,
   "criteria": {
     "repeat": 3,
     "mutationScore": 0.8,

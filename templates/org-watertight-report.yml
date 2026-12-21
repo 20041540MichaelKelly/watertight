@@ -5,17 +5,26 @@ on:
   workflow_run:
     workflows: [Watertight]
     types: [completed]
+  # Only used to hear that a person added the approval label.
+  pull_request_target:
+    types: [labeled]
 
 permissions:
   actions: read
-  contents: read
+  contents: write # stores before and after pictures on the watertight-screens branch
+  issues: write
   pull-requests: write
   statuses: write
 
 jobs:
   report:
     # Drafts are skipped and superseded runs are cancelled. Neither may count as a pass.
-    if: github.event.workflow_run.event == 'pull_request' && contains(fromJSON('["success","failure","timed_out"]'), github.event.workflow_run.conclusion)
+    if: >-
+      (github.event_name == 'pull_request_target' && github.event.label.name == 'watertight-approved') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+      contains(fromJSON('["success","failure","timed_out"]'), github.event.workflow_run.conclusion))
     runs-on: __RUNNER__
+    concurrency:
+      group: watertight-report-${{ github.event.workflow_run.head_branch || github.event.pull_request.head.ref }}
     steps:
       - uses: __REPORT__

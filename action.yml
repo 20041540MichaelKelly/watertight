@@ -11,6 +11,16 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Read the linked issue
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        script: |
+          // Examples in the issue were written before the code, so they are the best evidence there is.
+          const pr = context.payload.pull_request, { owner, repo } = context.repo, found = [];
+          const refs = [...new Set([...(pr.body ?? '').matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/gi)].map((m) => +m[1]))].slice(0, 5);
+          for (const issue_number of refs) try { found.push((await github.rest.issues.get({ owner, repo, issue_number })).data); } catch { core.notice(`Could not read issue #${issue_number}`); }
+          const spec = { source: found.map((i) => `issue #${i.number}`).join(', '), author: [...new Set(found.map((i) => i.user.login))].join(', '), prAuthor: pr.user.login, text: found.map((i) => i.body ?? '').join('\n') };
+          require('fs').writeFileSync(`${process.env.RUNNER_TEMP}/watertight-issue.json`, JSON.stringify(spec));
     - name: Prove it
       shell: bash
       env:
@@ -20,4 +30,4 @@ runs:
           echo "::notice::Watertight is not on the base branch yet, so this PR was not judged."
           exit 0
         fi
-        node "$GITHUB_ACTION_PATH/src/cli.mjs" run --base HEAD^1 --head HEAD --out "$RUNNER_TEMP/watertight-out"
+        node "$GITHUB_ACTION_PATH/src/cli.mjs" run --base HEAD^1 --head HEAD --spec "$RUNNER_TEMP/watertight-issue.json" --out "$RUNNER_TEMP/watertight-out"

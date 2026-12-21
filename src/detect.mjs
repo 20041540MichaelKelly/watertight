@@ -67,6 +67,9 @@ export function detectProject(root, dir) {
 export const DEFAULTS = {
   projects: {},        // { "web": { "install": "...", "commands": { "test": "...", "lint": false }, "mutationTest": "npx vitest related --run {file}" } }
   always: [],          // [{ "name": "schema check", "run": "npx prisma validate", "dir": "." }]  runs whatever the PR touches
+  existingBehaviour: 'approve', // 'approve': a person confirms when existing answers or screens change. 'show': only report it.
+  requireExamples: false,       // true: every PR must link an issue that contains examples of the right answer
+  selfApprove: false,           // true: the PR author may approve their own changes (for people working alone)
   criteria: { repeat: 3, mutationScore: 0.8, maxMutants: 40, mutationMinutes: 15, commandMinutes: 10, failToPass: true, uiNeedsProbe: false },
 };
 

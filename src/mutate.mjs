@@ -60,7 +60,7 @@ const WORDS = {
   py: [[/\bTrue\b/g, 'False'], [/\bFalse\b/g, 'True'], [/(?<=\s)and(?=\s)/g, 'or'], [/(?<=\s)or(?=\s)/g, 'and'], [/\bis not\b/g, 'is'], [/\bnot in\b/g, 'in']],
 };
 // Lines where a surviving mutant tells a reviewer nothing useful.
-const ARID = [/^\s*(import\b|from\s+\S+\s+import\b|export\s+(\*|\{[^}]*\})\s+from\b|package\s|using\s)/, /\b(console|logger|log|slog|logging)\.\w+\(/, /\bfmt\.Print/, /^\s*print\(/, /^\s*(export\s+)?(declare\s+)?(type|interface)\s/, /^\s*@\w+/];
+const ARID = [/\b(createRoot|hydrateRoot)\(/, /^\s*(import\b|from\s+\S+\s+import\b|export\s+(\*|\{[^}]*\})\s+from\b|package\s|using\s)/, /\b(console|logger|log|slog|logging)\.\w+\(/, /\bfmt\.Print/, /^\s*print\(/, /^\s*(export\s+)?(declare\s+)?(type|interface)\s/, /^\s*@\w+/];
 
 function matching(s, open) {
   const pair = { '(': ')', '{': '}' }[s[open]];
