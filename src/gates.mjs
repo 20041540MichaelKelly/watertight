@@ -51,10 +51,22 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
     // 1. Every command, whatever the stack.
     const rows = [], cmdFails = [], installed = new Set();
     const record = (label, r) => { rows.push({ label, ok: r.ok, ms: r.ms }); if (!r.ok) cmdFails.push({ what: `\`${label}\` ${r.timedOut ? 'timed out' : `exited with code ${r.code}`}`, output: tail(r.out), fix: 'Run the same command locally and fix the first error it prints.' }); return r.ok; };
-    const install = async (root, p) => { if (!p.install || installed.has(root + p.install.dir)) return null; installed.add(root + p.install.dir); return run(root, p.install.dir, p.install.cmd); };
+    const steps = [...config.prepare, ...(process.env.WATERTIGHT_PREPARE ? JSON.parse(process.env.WATERTIGHT_PREPARE) : [])], prepared = new Set();
+    // Builds and generated clients git does not keep: run once per checkout, after its install.
+    const prepare = async (root) => {
+      if (prepared.has(root)) return null;
+      prepared.add(root);
+      for (const cmd of steps) { const r = await run(root, '.', cmd); if (!r.ok) return { ...r, out: `prepare step \`${cmd}\` failed\n${r.out}` }; }
+      return null;
+    };
+    const install = async (root, p) => {
+      let r = null;
+      if (p.install && !installed.has(root + p.install.dir)) { installed.add(root + p.install.dir); r = await run(root, p.install.dir, p.install.cmd); if (!r.ok) return r; }
+      return (await prepare(root)) ?? r;
+    };
     for (const p of projects) {
       if (p.broken) { cmdFails.push({ what: `${p.dir}: ${p.broken}`, fix: 'Fix the file.' }); continue; }
-      const ins = await install(H, p); p.ready = !ins || record(at(p, p.install.cmd), ins);
+      const ins = await install(H, p); p.ready = !ins || record(at(p, p.install?.cmd ?? "prepare"), ins);
       if (!p.ready) continue;
       for (const k of ['lint', 'typecheck', 'build', ...Object.keys(p.commands).filter((k) => !['lint', 'typecheck', 'build', 'test'].includes(k))]) {
         if (p.commands[k]) record(at(p, p.commands[k]), await run(H, p.dir, p.commands[k])); else if (['lint', 'typecheck'].includes(k) && p.kind !== 'go') notChecked.push(`${k} for \`${p.dir}\`: no command found.`);

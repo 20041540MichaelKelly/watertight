@@ -66,6 +66,7 @@ export function detectProject(root, dir) {
 
 export const DEFAULTS = {
   projects: {},        // { "web": { "install": "...", "commands": { "test": "...", "lint": false }, "mutationTest": "npx vitest related --run {file}" } }
+  prepare: [],         // ["yarn build:shared"]  runs from the repo root after installing, in every checkout
   always: [],          // [{ "name": "schema check", "run": "npx prisma validate", "dir": "." }]  runs whatever the PR touches
   existingBehaviour: 'approve', // 'approve': a person confirms when existing answers or screens change. 'show': only report it.
   requireExamples: false,       // true: every PR must link an issue that contains examples of the right answer
