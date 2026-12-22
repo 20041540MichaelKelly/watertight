@@ -73,6 +73,7 @@ test('integrity', () => {
 test('config typos are errors, not silent defaults', () => {
   assert.throws(() => loadConfig('{"criteria":{"mutationscore":0.1}}'), /mutationscore/);
   assert.equal(loadConfig('{"criteria":{"repeat":5}}').criteria.mutationScore, 0.8);
+  assert.deepEqual(loadConfig("{\"prepare\":[\"yarn build:shared\"]}").prepare, ["yarn build:shared"]);
 });
 test('hostile output cannot break out of the report or the annotations', () => {
   const r = { verdict: 'fail', head: 'a'.repeat(40), base: 'b'.repeat(40), ms: 1, notChecked: [], gates: [{ id: 'x', title: 'T', status: 'fail', summary: 's', failures: [{ path: 'a,b.js', line: 1, what: 'w\n::warning::x', output: '```\n# hi' }] }] };

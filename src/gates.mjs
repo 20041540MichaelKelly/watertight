@@ -16,6 +16,13 @@ const tail = (s, n = 25) => s.replace(/\u001b\[[0-9;]*m/g, '').trimEnd().split('
 const venv = (root, dir) => { const bin = join(root, dir, '.venv', 'bin'); return existsSync(bin) ? { PATH: `${bin}:${process.env.PATH}` } : undefined; };
 const at = (p, cmd) => (p.dir === '.' ? cmd : `${cmd}   (in ${p.dir})`);
 
+// Seaworthy passes its own list, which replaces the config's so the steps are not run twice.
+function prepareSteps(config) {
+  const fromEnv = process.env.WATERTIGHT_PREPARE;
+  if (!fromEnv) return config.prepare;
+  try { return JSON.parse(fromEnv); } catch (e) { throw new Error(`WATERTIGHT_PREPARE is not a JSON list of commands: ${e.message}`); }
+}
+
 export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', intent = 'change', spec = null, outDir, log = () => {} }) {
   const t0 = Date.now(), head = git(repo, 'rev-parse', headRef + '^{commit}').trim();
   const base = git(repo, 'merge-base', baseRef, head).trim();
@@ -51,10 +58,21 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
     // 1. Every command, whatever the stack.
     const rows = [], cmdFails = [], installed = new Set();
     const record = (label, r) => { rows.push({ label, ok: r.ok, ms: r.ms }); if (!r.ok) cmdFails.push({ what: `\`${label}\` ${r.timedOut ? 'timed out' : `exited with code ${r.code}`}`, output: tail(r.out), fix: 'Run the same command locally and fix the first error it prints.' }); return r.ok; };
-    const install = async (root, p) => { if (!p.install || installed.has(root + p.install.dir)) return null; installed.add(root + p.install.dir); return run(root, p.install.dir, p.install.cmd); };
+    const steps = prepareSteps(config), prepared = new Map();
+    // Builds and generated clients git does not keep: run once per checkout, after its install.
+    const runSteps = async (root) => {
+      for (const cmd of steps) { const r = await run(root, '.', cmd); if (!r.ok) return { ...r, label: `prepare: ${cmd}` }; }
+      return null;
+    };
+    const prepare = (root) => { if (!prepared.has(root)) prepared.set(root, runSteps(root)); return prepared.get(root); };
+    const install = async (root, p) => {
+      let r = null;
+      if (p.install && !installed.has(root + p.install.dir)) { installed.add(root + p.install.dir); r = await run(root, p.install.dir, p.install.cmd); if (!r.ok) return r; }
+      return (await prepare(root)) ?? r;
+    };
     for (const p of projects) {
       if (p.broken) { cmdFails.push({ what: `${p.dir}: ${p.broken}`, fix: 'Fix the file.' }); continue; }
-      const ins = await install(H, p); p.ready = !ins || record(at(p, p.install.cmd), ins);
+      const ins = await install(H, p); p.ready = !ins || record(at(p, ins.label ?? p.install.cmd), ins);
       if (!p.ready) continue;
       for (const k of ['lint', 'typecheck', 'build', ...Object.keys(p.commands).filter((k) => !['lint', 'typecheck', 'build', 'test'].includes(k))]) {
         if (p.commands[k]) record(at(p, p.commands[k]), await run(H, p.dir, p.commands[k])); else if (['lint', 'typecheck'].includes(k) && p.kind !== 'go') notChecked.push(`${k} for \`${p.dir}\`: no command found.`);
