@@ -1,7 +1,7 @@
 // Each test builds a real git repo, opens a "PR", and runs the whole gate on it.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -92,6 +92,19 @@ test('a linter that rewrites files does not change what is judged', async () => 
   const fix = `import fs from 'node:fs'; fs.writeFileSync('fee.js', 'export const fee = () => 0;\\n');`;
   const r = await pr({ ...BASE, 'package.json': JSON.stringify({ name: 'x', type: 'module', scripts: { test: 'node --test', lint: 'node fix.config.js' } }), 'fix.config.js': fix }, { 'fee.js': FEE, 'fee.test.js': GOOD });
   assert.equal(r.g.tests.status, 'pass'); assert.equal(r.g.mutation.status, 'pass');
+});
+test('stopped half way, it leaves nothing running and nothing behind', async () => {
+  const repo = mkdtempSync(join(tmpdir(), 'wt-test-')), own = mkdtempSync(join(tmpdir(), 'wt-own-')), pid = join(own, 'pid'); made.push(repo, own);
+  const g = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: repo, stdio: 'pipe' }).toString();
+  g('init', '-qb', 'main'); for (const [p, c] of Object.entries(BASE)) writeFileSync(join(repo, p), c); g('add', '-A'); g('commit', '-qm', 'a'); g('checkout', '-qb', 'pr');
+  writeFileSync(join(repo, 'fee.js'), FEE); writeFileSync(join(repo, 'fee.test.js'), `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(pid)}, String(process.pid)); for (;;);\n`); g('add', '-A'); g('commit', '-qm', 'b');
+  const p = spawn(process.execPath, [join(import.meta.dirname, '../src/cli.mjs'), 'run', '--base', 'main', '--out', join(own, 'out')], { cwd: repo, env: { ...process.env, TMPDIR: own, NODE_TEST_CONTEXT: '' }, stdio: 'ignore' });
+  for (let i = 0; !existsSync(pid) && i < 200; i++) await new Promise((r) => setTimeout(r, 100));
+  const child = Number(readFileSync(pid, 'utf8')), ended = new Promise((r) => p.on('exit', r)); p.kill('SIGTERM');
+  assert.equal(await ended, 143); await new Promise((r) => setTimeout(r, 300));
+  const state = () => { try { return execFileSync('ps', ['-o', 'stat=', '-p', String(child)]).toString().trim(); } catch { return ''; } };
+  assert.match(state(), /^(Z.*)?$/, 'the test it started is still running');
+  assert.deepEqual(readdirSync(own).filter((f) => f.startsWith('watertight-')), []); assert.equal(g('worktree', 'list').trim().split('\n').length, 1);
 });
 test('flaky tests are called flaky', async () => {
   const mark = join(tmpdir(), `wt-flake-${process.pid}`); made.push(mark);

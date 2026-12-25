@@ -1,5 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { changes, git, show } from './git.mjs';
 import { applyOverrides, detectProject, isSource, isTest, isUi, loadConfig, projectDirFor } from './detect.mjs';
@@ -8,7 +7,7 @@ import { apply, bare, generate, newNames, pick } from './mutate.mjs';
 import { compareViews, findChrome, httpProbe, openChrome, pageProbe, withApp } from './probe.mjs';
 import { callAll, candidates, functionsIn, grid, langOf, literals, pyList, showCall, siblings } from './behaviour.mjs';
 import { parseSpec, matches } from './spec.mjs';
-import { quote, sh } from './exec.mjs';
+import { folder, quote, sh } from './exec.mjs';
 
 const MISSING = /Cannot find module|ERR_MODULE_NOT_FOUND|Failed to resolve import|does not provide an export|is not exported|undefined: \w|has no field or method|ImportError|ModuleNotFoundError|AttributeError: module|is not a function|is not defined/;
 const tail = (s, n = 25) => s.replace(/\u001b\[[0-9;]*m/g, '').trimEnd().split('\n').slice(-n).join('\n').slice(-3000);
@@ -79,7 +78,7 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
     bad.length ? `${bad.length} problem${bad.length > 1 ? 's' : ''}` : found.length ? `${found.length} thing${found.length > 1 ? 's' : ''} for a person to confirm` : 'no skipped tests, suppressions or CI edits',
     { failures: bad, asks, warnings: found.filter((f) => f.level === 'warn') });
 
-  const tmp = mkdtempSync(join(tmpdir(), 'watertight-')), H = join(tmp, 'head'), B = join(tmp, 'base');
+  const tmp = folder('watertight-'), H = join(tmp, 'head'), B = join(tmp, 'base');
   try {
     git(repo, 'worktree', 'add', '--detach', H, head); git(repo, 'worktree', 'add', '--detach', B, base);
     const allSrc = files.filter((f) => f.status !== 'D' && isSource(f.path)), src = allSrc.filter((f) => projectDirFor(H, f.path) !== null), removedSrc = files.filter((f) => f.status === 'D' && isSource(f.path));
@@ -228,7 +227,8 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
         if (!bp.ready) { blocked++; notChecked.push(`fail-to-pass for \`${p.dir}\`: the base branch does not install.`); continue; }
         if (!holds(await oldSuite(p, bp), p.before)) { res.push('tests that failed on the old code pass now'); continue; }
         for (const f of live) { put(B, f.path, show(repo, head, f.path)); if (f.oldPath !== f.path) rmSync(join(B, f.oldPath), { force: true }); }
-        const r = await run(B, p.dir, bp.commands.test);
+        // On the old code a new test may never end: the change may be what ends it.
+        const r = await run(B, p.dir, bp.commands.test, Math.max(60_000, (p.testMs ?? 0) * 4));
         git(B, 'checkout', '-q', '--force', base); git(B, 'clean', '-fdq', '-e', 'node_modules', '-e', '.venv');
         if (holds(r, p.before)) (w === 'logic' ? fails : warns).push({ path: live[0].path, line: live[0].added[0]?.line ?? 1, what: `The new tests pass on the old code too, so they do not test this change: ${live.map((f) => '`' + f.path + '`').join(', ')}.`, fix: 'Assert the behaviour that is new. If nothing should change, label the PR `refactor`.' });
         else res.push(MISSING.test(r.out) ? 'they fail on the old code, but only because the new code is missing there (weak evidence)' : 'they fail on the old code and pass on the new');

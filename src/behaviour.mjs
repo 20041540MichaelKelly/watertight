@@ -1,11 +1,10 @@
 // What does the code do, whatever its tests say? Calls the old and the new version of each changed
 // function with the same inputs and compares the answers. No test written in the PR is involved.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mask } from './mutate.mjs';
-import { quote, sh } from './exec.mjs';
+import { folder, quote, sh } from './exec.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const langOf = (p) => (/\.py$/.test(p) ? 'py' : /\.go$/.test(p) ? 'go' : /\.[cm]?[jt]sx?$/.test(p) ? 'js' : null);
@@ -121,7 +120,7 @@ function jsImpure(texts, name) {
 
 // Runs calls = [{name, args}] against one version of a file. Returns { ok, out: ["json"...] } or { ok:false, why }.
 export async function callAll({ root, dir, path, calls, env, goFiles }) {
-  const lang = langOf(path), tmp = mkdtempSync(join(tmpdir(), 'wt-call-')), names = [...new Set(calls.map((c) => c.name))];
+  const lang = langOf(path), tmp = folder('wt-call-'), names = [...new Set(calls.map((c) => c.name))];
   try {
     if (lang === 'go') {
       const pkgDir = dirname(join(root, path)), src = readFileSync(join(root, path), 'utf8'), pkg = /^package (\w+)/m.exec(src)?.[1], fns = goFiles.flatMap((s) => functionsIn(s, 'go'));
