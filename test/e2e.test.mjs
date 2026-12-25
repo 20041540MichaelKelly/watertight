@@ -45,6 +45,44 @@ test('a failing test is reported and later checks are blocked, not passed', asyn
   const r = await pr(BASE, { 'fee.js': 'export const fee = (n) => n + 1;\n' });
   assert.equal(r.verdict, 'fail'); assert.match(r.g.tests.failures[0].output, /6 !== 5/); assert.equal(r.g.mutation.status, 'unknown');
 });
+test('what was already failing is not blamed on the change, and proves nothing either', async () => {
+  const old = { ...BASE, 'old.test.js': `import test from 'node:test'; test('old', () => { throw new Error('red for weeks'); });` };
+  const r = await pr(old, { 'fee.js': FEE, 'fee.test.js': GOOD });
+  assert.equal(r.verdict, 'inconclusive'); assert.equal(r.g.tests.status, 'unknown'); assert.match(r.g.tests.summary, /already fail/); assert.match(r.g.tests.warnings[0].output, /red for weeks/);
+  const worse = await pr(old, { 'fee.js': 'export const fee = (n) => n + 1;\n' });
+  assert.equal(worse.verdict, 'fail'); assert.match(worse.g.tests.failures[0].what, /makes more of it fail/); assert.doesNotMatch(worse.g.tests.failures[0].output, /old/);
+});
+test('a lint error that was there before is a warning, and a new one still fails', async () => {
+  const lint = `import fs from 'node:fs'; let bad = 0; fs.readFileSync('fee.js', 'utf8').split('\\n').forEach((l, i) => { if (/var /.test(l)) { bad++; console.log('fee.js:' + (i + 1) + ' no var: ' + l.trim()); } }); process.exit(bad ? 1 : 0);`;
+  const base = { ...BASE, 'package.json': JSON.stringify({ name: 'x', type: 'module', scripts: { test: 'node --test', lint: 'node lint.config.js' } }), 'lint.config.js': lint, 'fee.js': 'var a = 1;\nexport const fee = (n) => n;\n' };
+  const same = await pr(base, { 'fee.js': '\nvar a = 1;\n' + FEE, 'fee.test.js': GOOD });
+  assert.equal(same.g.commands.status, 'warn', JSON.stringify(same.g.commands)); assert.match(same.g.commands.warnings[0].what, /already fails without this change/); assert.equal(same.verdict, 'approval');
+  const more = await pr(base, { 'fee.js': 'var a = 1;\nvar b = 2;\n' + FEE, 'fee.test.js': GOOD });
+  assert.equal(more.g.commands.status, 'fail'); assert.equal(more.g.commands.failures[0].output, 'fee.js:2 no var: var b = 2;');
+});
+test('a project that does not install, before or after, is not called broken by the change', async () => {
+  const base = { ...BASE, 'watertight.config.json': '{"criteria":{"repeat":1},"projects":{".":{"install":"echo no network; exit 1"}}}' };
+  const r = await pr(base, { 'fee.js': FEE, 'fee.test.js': GOOD });
+  assert.equal(r.verdict, 'inconclusive'); assert.equal(r.g.commands.status, 'unknown'); assert.match(r.g.commands.summary, /with or without this change/); assert.equal(r.g.commands.failures.length, 0);
+});
+test('a comment, a type or a renamed test is not asked for new evidence', async () => {
+  const r = await pr({ ...BASE, 'fee.js': '// teh fee\n' + FEE, 'fee.test.js': GOOD }, { 'fee.js': '// the fee\n' + FEE, 'fee.test.js': GOOD.replace("test('", "test('the ") });
+  assert.equal(r.verdict, 'pass', JSON.stringify(r.gates.map((g) => [g.id, g.status, g.summary]))); assert.match(r.g.failtopass.summary, /nothing new to test/);
+  const gone = await pr({ ...BASE, 'fee.js': FEE, 'fee.test.js': GOOD }, { 'fee.js': FEE.replace('  if (n > 100) {\n    return n - 10;\n  }\n', ''), 'fee.test.js': t(`assert.equal(fee(5), 5);`) });
+  assert.equal(gone.g.failtopass.status, 'fail', 'taking logic away is a change');
+});
+test('a new function whose test is empty is stopped, and a change with nothing to pin down is shown to a person', async () => {
+  const base = { ...BASE, 'fee.js': 'export const NAME = "fee";\nexport const fee = (n) => n;\n' };
+  const empty = await pr(base, { 'fee.js': base['fee.js'] + 'export function label(o) {\n  return o.name;\n}\n', 'fee.test.js': base['fee.test.js'] + "test('label', () => { /* TODO */ });\n" });
+  assert.equal(empty.g.failtopass.status, 'fail', JSON.stringify(empty.g.failtopass));
+  const word = await pr(base, { 'fee.js': base['fee.js'].replace('"fee"', '"charge"'), 'fee.test.js': base['fee.test.js'].replace("test('", "test('the ") });
+  assert.equal(word.g.failtopass.status, 'warn', JSON.stringify(word.g.failtopass)); assert.equal(word.g.failtopass.warnings.length, 1);
+});
+test('a linter that rewrites files does not change what is judged', async () => {
+  const fix = `import fs from 'node:fs'; fs.writeFileSync('fee.js', 'export const fee = () => 0;\\n');`;
+  const r = await pr({ ...BASE, 'package.json': JSON.stringify({ name: 'x', type: 'module', scripts: { test: 'node --test', lint: 'node fix.config.js' } }), 'fix.config.js': fix }, { 'fee.js': FEE, 'fee.test.js': GOOD });
+  assert.equal(r.g.tests.status, 'pass'); assert.equal(r.g.mutation.status, 'pass');
+});
 test('flaky tests are called flaky', async () => {
   const mark = join(tmpdir(), `wt-flake-${process.pid}`); made.push(mark);
   const r = await pr(BASE, { 'fee.js': FEE, 'fee.test.js': GOOD, 'z.test.js': `import test from 'node:test';import fs from 'node:fs';test('z',()=>{if(fs.existsSync(${JSON.stringify(mark)}))throw new Error('second run');fs.writeFileSync(${JSON.stringify(mark)},'')});` });

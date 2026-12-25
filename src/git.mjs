@@ -7,7 +7,7 @@ export function show(cwd, ref, path) {
   try { return git(cwd, 'show', `${ref}:${path}`); } catch { return null; }
 }
 
-// [{status:'A'|'M'|'D'|'R', path, oldPath, added:[{line,text}], removed:[text]}]
+// [{status:'A'|'M'|'D'|'R', path, oldPath, added:[{line,text}], removed:[text], gone:[line in the old file]}]
 export function changes(cwd, base, head) {
   const raw = git(cwd, 'diff', '--name-status', '-z', '-M', base, head).split('\0');
   const files = [];
@@ -24,15 +24,15 @@ export function changes(cwd, base, head) {
 }
 
 export function parseHunks(diff) {
-  const added = [], removed = [];
-  let n = 0, inHunk = false;
+  const added = [], removed = [], gone = [];
+  let n = 0, o = 0, inHunk = false;
   for (const l of diff.split('\n')) {
-    const m = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l);
-    if (m) { n = +m[1]; inHunk = true; continue; }
+    const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l);
+    if (m) { o = +m[1]; n = +m[2]; inHunk = true; continue; }
     if (l.startsWith('diff --git')) { inHunk = false; continue; }
     if (!inHunk) continue;
     if (l[0] === '+') added.push({ line: n++, text: l.slice(1) });
-    else if (l[0] === '-') removed.push(l.slice(1));
+    else if (l[0] === '-') { removed.push(l.slice(1)); gone.push(o++); }
   }
-  return { added, removed };
+  return { added, removed, gone };
 }

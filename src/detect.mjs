@@ -2,10 +2,10 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-const TEST = [/\.(test|spec|cy)\.[cm]?[jt]sx?$/, /_test\.(go|py)$/, /(^|\/)test_[^/]+\.py$/, /(^|\/)conftest\.py$/, /(^|\/)(__tests__|__mocks__|__snapshots__|tests?|e2e|cypress|testdata|fixtures)\//, /\.snap$/];
+const TEST = [/\.(test|spec|cy)(-d)?\.[cm]?[jt]sx?$/, /(^|\/)tests?\.[cm]?[jt]sx?$/, /(^|\/)specs?\/.*\.[cm]?[jt]sx?$/, /_test\.(go|py|ts)$/, /(^|\/)test_[^/]+\.py$/, /(^|\/)conftest\.py$/, /(^|\/)(__tests__|__mocks__|__snapshots__|tests?|e2e|cypress|testdata|fixtures)\//, /\.snap$/];
 const SOURCE = /\.([cm]?[jt]sx?|go|py|vue|svelte)$/;
 const UI = /\.(tsx|jsx|vue|svelte|css|scss|sass|less|html)$/;
-const CONFIGISH = /(^|\/)([^/]+\.config\.[cm]?[jt]s|\.eslintrc[^/]*)$|\.d\.ts$/;
+const CONFIGISH = /(^|\/)([^/]+\.config\.[cm]?[jt]s|\.eslintrc[^/]*)$|\.d\.[cm]?ts$|(^|\/)(bench(marks?)?|examples?)\//;
 
 export const isTest = (p) => TEST.some((r) => r.test(p));
 export const isSource = (p) => SOURCE.test(p) && !isTest(p) && !CONFIGISH.test(p);
@@ -28,6 +28,17 @@ function lockDir(root, dir) {
     for (const [f, cmd] of Object.entries(locks)) if (existsSync(join(root, d, f))) return { dir: d, cmd };
     if (d === '.') return null;
   }
+}
+
+function section(toml, name) {
+  const lines = toml.split('\n'), at = lines.findIndex((l) => l.replace(/\s|#.*/g, '') === `[${name}]`);
+  if (at < 0) return [];
+  const rest = lines.slice(at + 1), end = rest.findIndex((l) => /^\[/.test(l));
+  return rest.slice(0, end < 0 ? undefined : end);
+}
+// The lists in one section of a pyproject.toml that hold what the tests need.
+function named(toml, name) {
+  return section(toml, name).map((l) => /^\s*["']?(dev|tests?|testing)["']?\s*=\s*\[/.exec(l)?.[1]).filter(Boolean);
 }
 
 // Commands for one project directory, read from the tree at `root`.
@@ -54,12 +65,19 @@ export function detectProject(root, dir) {
   } else if (MANIFESTS.slice(2).some(has)) {
     p.kind = 'python';
     const text = MANIFESTS.slice(2).concat('requirements-dev.txt').filter(has).map((f) => readFileSync(join(root, dir, f), 'utf8')).join('\n');
-    const extra = /^\s*(dev|tests?)\s*=\s*\[/m.exec(text)?.[1];
-    const what = [has('requirements.txt') && '-r requirements.txt', has('requirements-dev.txt') && '-r requirements-dev.txt', (has('pyproject.toml') && /^\[(project|build-system)\]/m.test(text) || has('setup.py')) && (extra ? `-e '.[${extra}]'` : '-e .')].filter(Boolean).join(' ');
-    if (what) p.install = { dir, cmd: `python3 -m venv --system-site-packages .venv && .venv/bin/python -m pip install -q ${what}` };
-    p.commands.test = /pytest/.test(text) || has('pytest.ini') ? 'python3 -m pytest -q' : 'python3 -m unittest';
-    if (/ruff/.test(text)) p.commands.lint = 'python3 -m ruff check .';
-    if (/mypy/.test(text)) p.commands.typecheck = 'python3 -m mypy .';
+    const toml = has('pyproject.toml') ? readFileSync(join(root, dir, 'pyproject.toml'), 'utf8') : '';
+    const extras = named(toml, 'project.optional-dependencies'), groups = named(toml, 'dependency-groups');
+    const files = ['requirements.txt', ...['dev', 'test', 'tests'].flatMap((n) => [`requirements-${n}.txt`, `${n}-requirements.txt`, `requirements/${n}.txt`])].filter(has);
+    const what = [...files.map((f) => `-r ${f}`), ...groups.map((g) => `--group ${g}`), (/^\[(project|build-system)\]/m.test(toml) || has('setup.py')) && (extras.length ? `-e '.[${extras}]'` : '-e .')].filter(Boolean).join(' ');
+    // Dependency groups need pip 25.1, which is newer than what many Pythons ship with.
+    const pytest = /pytest/.test(text) || has('pytest.ini') || files.some((f) => /pytest/.test(readFileSync(join(root, dir, f), 'utf8')));
+    // A project that lists its test tools gets only those. One that does not may be counting on what the machine has.
+    const own = extras.length || groups.length || files.some((f) => f !== 'requirements.txt');
+    if (what) p.install = { dir, cmd: `python3 -m venv ${own ? '' : '--system-site-packages '}.venv && .venv/bin/python -m pip install -q ${groups.length ? `'pip>=25.1' && .venv/bin/python -m pip install -q ` : ''}${what}${own && pytest ? ' pytest' : ''}` };
+    p.commands.test = pytest ? 'python3 -m pytest -q' : 'python3 -m unittest';
+    if (/ruff/.test(text)) p.commands.lint = 'python3 -m ruff check --no-fix .';
+    const scoped = section(toml, 'tool.mypy').some((l) => /^\s*(files|packages|modules)\s*=/.test(l)) || has('mypy.ini') && /^\s*(files|packages|modules)\s*=/m.test(readFileSync(join(root, dir, 'mypy.ini'), 'utf8'));
+    if (/mypy/.test(text)) p.commands.typecheck = `python3 -m mypy${scoped ? '' : ' .'}`;
   }
   return p;
 }
