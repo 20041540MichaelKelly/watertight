@@ -3,9 +3,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { candidates, grid } from '../src/behaviour.mjs';
 import { apply, bare, generate, mask, newNames, pick } from '../src/mutate.mjs';
 import { integrity } from '../src/integrity.mjs';
-import { detectProject, isSource, isTest, isUi, loadConfig } from '../src/detect.mjs';
+import { detectProject, poetryTests, isSource, isTest, isUi, loadConfig } from '../src/detect.mjs';
 import { failing, fresh, holds, quickTests } from '../src/gates.mjs';
 import { parseHunks } from '../src/git.mjs';
 import { annotations, markdown } from '../src/report.mjs';
@@ -78,6 +79,27 @@ test('new functions are found by name, and edited ones are not new', () => {
   assert.deepEqual(n('a.go', 'func (r *Router) Omit(v bool) *Router {\n\treturn r\n}'), ['Omit']); assert.deepEqual(n('a.py', 'async def go(x):'), ['go']);
   assert.deepEqual(n('a.ts', 'export const pay = async (x) => x;\n  static make(a: string): B {\n  if (a) {\n// function no() {'), ['pay', 'make']);
   assert.deepEqual(n('a.ts', 'export function fee(n: number | null) {', 'export function fee(n: number) {'), []);
+});
+test('python: locked versions are used, and what Poetry lists is understood', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wt-uv-'));
+  writeFileSync(join(dir, 'uv.lock'), ''); writeFileSync(join(dir, 'pyproject.toml'), '[project]\nname = "x"\n[dependency-groups]\ntests = ["pytest"]\n');
+  const { cmd } = detectProject(dir, '.').install; assert.match(cmd, /uv sync -q --frozen --python python3 --group tests/); assert.match(cmd, /else python3 -m venv \.venv .*--group tests -e \. pytest; fi$/);
+  rmSync(dir, { recursive: true, force: true });
+  assert.deepEqual(poetryTests('[tool.poetry.group.dev.dependencies]\npytest = "^8.1"\nblack = "*"\nmypy = "~1.2.3"\nold = "^0.4.2"\nx = { version = ">=2,<3", extras = ["a", "b"] }\nmine = { path = "../mine" }\npin = "1.2"\n[tool.other]\nz = "1"\n'),
+    ['pytest>=8.1,<9', 'black', 'mypy>=1.2.3,<1.3', 'old>=0.4.2,<0.5', 'x[a,b]>=2,<3', 'pin==1.2']);
+});
+test('either of several types gets values of each', () => {
+  const c = (t, l) => candidates(t, { nums: [], strs: [] }, l);
+  for (const [t, l] of [['float | str', 'py'], ['Union[float, str]', 'py'], ['number | string', 'js']]) assert.ok(c(t, l).includes(1.5) && c(t, l).includes('a'), t);
+  assert.ok(c('Optional[int]', 'py').includes(null)); assert.ok(c('number | Money', 'js').includes(1)); assert.equal(c('Money | null', 'js'), null); assert.deepEqual(c(`'a' | 'b'`, 'js'), ['a', 'b']);
+});
+test('no value is left out when there are too many combinations to ask', () => {
+  const n = (k) => Array.from({ length: k }, (_, i) => i);
+  for (const sizes of [[16, 2, 2, 10], [16, 16, 16], [240, 3], [7, 5, 3, 11]]) {
+    const g = grid(sizes.map(n)); assert.equal(g.length, 240); assert.equal(new Set(g.map(String)).size, 240);
+    sizes.forEach((k, i) => assert.equal(new Set(g.map((a) => a[i])).size, k, `${sizes} at ${i}`));
+  }
+  assert.equal(grid([n(3), n(4)]).length, 12);
 });
 test('a run is as good as the one before it if only the same tests fail', () => {
   const r = (out, more = {}) => ({ ok: false, timedOut: false, out, ...more });
