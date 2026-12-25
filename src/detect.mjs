@@ -38,7 +38,9 @@ function section(toml, name) {
 }
 // The lists in one section of a pyproject.toml that hold what the tests need.
 function named(toml, name) {
-  return section(toml, name).map((l) => /^\s*["']?(dev|tests?|testing)["']?\s*=\s*\[/.exec(l)?.[1]).filter(Boolean);
+  // A table can also be written a line at a time in the one above it: optional-dependencies.tests = [
+  const [above, last] = name.split('.'), dotted = last ? section(toml, above).map((l) => new RegExp(`^\\s*${last}\\s*\\.\\s*["']?(dev|tests?|testing)["']?\\s*=\\s*\\[`).exec(l)?.[1]).filter(Boolean) : [];
+  return dotted.concat(section(toml, name).map((l) => /^\s*["']?(dev|tests?|testing)["']?\s*=\s*\[/.exec(l)?.[1]).filter(Boolean));
 }
 
 // Commands for one project directory, read from the tree at `root`.
@@ -58,6 +60,7 @@ export function detectProject(root, dir) {
     const map = { lint: pick('lint'), typecheck: pick('typecheck', 'type-check', 'tsc', 'check-types'), build: pick('build'), test: pick('test:ci', 'test:unit', 'test'), e2e: pick('test:e2e', 'e2e') };
     for (const [k, n] of Object.entries(map)) if (n) p.commands[k] = `npm run -s ${n}`;
     if (/no test specified/.test(s[map.test] ?? '')) delete p.commands.test;
+    p.script = s[map.test];
     if (!map.typecheck && has('tsconfig.json') && deps.typescript) p.commands.typecheck = 'npx --no-install tsc --noEmit';
   } else if (has('go.mod')) {
     p.kind = 'go';

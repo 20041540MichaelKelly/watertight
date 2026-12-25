@@ -24,6 +24,33 @@ export function fresh(now, was, roots = []) {
 }
 // How test runners name a test that failed: jest, vitest, mocha, node, ava, pytest, unittest and go.
 const FAILED = /^\s*(not ok \d|✕|✖|✗|✘|×|●|FAIL(ED)?\b|ERROR(S?:| )|--- FAIL|\d+\) \S|\[fail\])/;
+// The tests a run says failed. What went wrong in them is left out, because the words change from run to run.
+export function failing(out) {
+  const n = new Map();
+  for (const l of out.replace(/\u001b\[[0-9;]*m/g, '').split('\n')) if (FAILED.test(l)) { const k = l.replace(/^(\s*(FAILED|ERROR) \S+) - .*/, '$1').replace(/\(?\d+(\.\d+)?\s*m?s\)?|\d+(\.\d+)?/g, 'N').trim(); n.set(k, (n.get(k) ?? 0) + 1); }
+  return n;
+}
+/** Whether a run is as good as can be asked: it passes, or it fails only the tests that failed before this change. */
+export function holds(r, before) {
+  if (r.ok || !before || r.timedOut) return r.ok;
+  const was = failing(before), now = failing(r.out);
+  return now.size > 0 && [...now].every(([k, n]) => n <= (was.get(k) ?? 0));
+}
+// A command that runs only the tests this change touches, for runners whose way of choosing is known.
+export function quickTests(p, files, read) {
+  const mine = files.filter((f) => /\.(py|go|[cm]?[jt]sx?)$/.test(f)); if (!mine.length || mine.length > 12) return null;
+  const list = mine.map(quote).join(' ');
+  if (p.kind === 'go') {
+    const names = [...new Set(mine.flatMap((f) => [...read(f).matchAll(/^func (Test\w+)\(/gm)].map((m) => m[1])))], dirs = [...new Set(mine.map((f) => './' + dirname(f)))];
+    return names.length && names.length <= 80 ? `go test -run ${quote(`^(${names.join('|')})$`)} ${dirs.map(quote).join(' ')}` : null;
+  }
+  if (/pytest/.test(p.commands.test)) return `${p.commands.test} ${list}`;
+  const s = (p.script ?? '').trim();
+  if (/^vitest( run| --run)?$/.test(s)) return `npx --no-install vitest run ${list}`;
+  if (/^jest( --\w+)*$/.test(s)) return `npx --no-install jest ${list}`;
+  if (/^node --test$/.test(s)) return `node --test ${list}`;
+  return null;
+}
 const ABSENT = /No module named ['"]?(ruff|mypy|pytest)\b|: command not found|could not determine executable to run/;
 const at = (p, cmd) => (p.dir === '.' ? cmd : `${cmd}   (in ${p.dir})`);
 
@@ -123,7 +150,7 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
     else gate('commands', 'Commands pass', cmdFails.length ? 'fail' : uninstallable ? 'unknown' : cmdWarns.length ? 'warn' : 'pass', uninstallable && !cmdFails.length ? 'the project does not install here, with or without this change' : `${rows.filter((r) => r.ok).length} of ${rows.length} passed`, { failures: cmdFails, warnings: cmdWarns, rows });
 
     // 2. The suite passes, and passes every time.
-    const tf = [], trows = [], known = []; let green = true;
+    const tf = [], trows = [], known = []; let green = true, blind = false;
     for (const p of projects) {
       const code = src.some((f) => projectDirFor(H, f.path) === p.dir);
       if (!p.ready) { green = false; continue; }
@@ -131,14 +158,19 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       const rs = []; for (let i = 0; i < C.repeat; i++) { rs.push(await run(H, p.dir, p.commands.test)); if (!rs[0].ok && i >= 1) break; }
       const ok = rs.filter((r) => r.ok).length; p.testMs = Math.max(...rs.map((r) => r.ms)); p.green = ok === rs.length;
       trows.push({ label: at(p, p.commands.test), ok: p.green, ms: p.testMs, note: `${ok}/${rs.length} runs passed` });
-      if (!p.green) { green = false; const r = rs.find((x) => !x.ok), bp = ok || r.timedOut ? null : await before(p);
+      if (!p.green) { const sofar = green; green = false; const r = rs.find((x) => !x.ok), bp = ok || r.timedOut ? null : await before(p);
         const was = bp?.ready && bp.commands.test ? await oldSuite(p, bp) : null;
         const worse = was && !was.ok && !was.timedOut ? fresh(r.out, was.out, [H, B]).filter((l) => FAILED.test(l)) : null;
         if (worse?.length) { tf.push({ what: `\`${at(p, p.commands.test)}\` was already failing, and this change makes more of it fail`, output: worse.slice(0, 20).join('\n'), fix: 'Fix the ones listed here. The others were failing before.' }); continue; }
-        if (worse) { known.push({ what: `\`${at(p, p.commands.test)}\` already fails without this change`, output: tail(r.out), fix: 'Until it passes on the main branch, it cannot show anything about this change.' }); continue; }
+        // The rest of the suite can still be asked, as long as the runner says which tests failed.
+        if (worse && rs.every((x) => holds(x, was.out))) {
+          p.before = was.out; p.green = true; green = sofar; const n = failing(was.out);
+          known.push({ what: `${n.size > 1 ? 'Some tests were' : 'A test was'} already failing without this change`, output: [...n.keys()].slice(0, 10).join('\n'), fix: 'Nothing to do with this change. Everything else was still checked.' }); continue;
+        }
+        if (worse) { blind = true; known.push({ what: `\`${at(p, p.commands.test)}\` already fails without this change`, output: tail(r.out), fix: 'Until it passes on the main branch, it cannot show anything about this change.' }); continue; }
         tf.push({ what: ok ? `Flaky: same code, ${ok} of ${rs.length} runs of \`${at(p, p.commands.test)}\` passed.` : `\`${at(p, p.commands.test)}\` ${r.timedOut ? 'timed out' : 'fails'}.`, output: tail(r.out), fix: ok ? 'Look for shared state, real clocks, random data or unawaited work.' : 'Fix the failing test or the code it caught.' }); }
     }
-    gate('tests', `Tests pass ${C.repeat} times in a row`, tf.length ? 'fail' : known.length ? 'unknown' : trows.length ? 'pass' : green ? 'none' : 'unknown', tf.length ? `${tf.length} problem${tf.length > 1 ? 's' : ''}` : known.length ? 'they already fail without this change' : trows.length ? trows.map((r) => r.note).join(', ') : green ? 'no tests to run' : 'blocked by a failed install', { failures: tf, warnings: known, rows: trows });
+    gate('tests', `Tests pass ${C.repeat} times in a row`, tf.length ? 'fail' : blind ? 'unknown' : known.length ? 'warn' : trows.length ? 'pass' : green ? 'none' : 'unknown', tf.length ? `${tf.length} problem${tf.length > 1 ? 's' : ''}` : blind ? 'they already fail without this change' : known.length ? 'all but the ones that failed before' : trows.length ? trows.map((r) => r.note).join(', ') : green ? 'no tests to run' : 'blocked by a failed install', { failures: tf, warnings: known, rows: trows });
 
     // Tests written before this PR did not know what the PR would do, so they cannot have been bent to fit it.
     await locked();
@@ -154,7 +186,7 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
         for (const f of old) { putRaw(H, base, f.oldPath); if (f.oldPath !== f.path) rmSync(join(H, f.path), { force: true }); }
         const r = await run(H, p.dir, p.commands.test);
         for (const f of old) { if (f.status === 'D' || f.oldPath !== f.path) rmSync(join(H, f.oldPath), { force: true }); if (f.status !== 'D') putRaw(H, head, f.path); }
-        if (!r.ok) { const f = old.find((x) => r.out.includes(x.path.split('/').at(-1))) ?? old[0]; items.push({ path: f.path, line: f.added[0]?.line ?? 1, what: `This PR ${f.status === 'D' ? 'deleted' : 'edited'} ${old.map((x) => '`' + x.path + '`').join(', ')}. The original version fails on the new code.`, ...(f.removed.length ? { before: f.removed[0].trim(), after: f.added[0]?.text.trim() ?? '(removed)' } : {}), output: tail(r.out, 14), fix: intent === 'refactor' ? 'A refactor should pass the tests it started with.' : 'Fix the code. If the old expectation really is out of date, a person has to say so.' }); }
+        if (!holds(r, p.before)) { const f = old.find((x) => r.out.includes(x.path.split('/').at(-1))) ?? old[0]; items.push({ path: f.path, line: f.added[0]?.line ?? 1, what: `This PR ${f.status === 'D' ? 'deleted' : 'edited'} ${old.map((x) => '`' + x.path + '`').join(', ')}. The original version fails on the new code.`, ...(f.removed.length ? { before: f.removed[0].trim(), after: f.added[0]?.text.trim() ?? '(removed)' } : {}), output: tail(r.out, 14), fix: intent === 'refactor' ? 'A refactor should pass the tests it started with.' : 'Fix the code. If the old expectation really is out of date, a person has to say so.' }); }
       }
       gate(id, title, !items.length ? 'pass' : intent === 'refactor' ? 'fail' : 'ask', items.length ? 'the PR changed tests that its own code breaks' : edited ? `${edited} edited test file${edited > 1 ? 's' : ''}, and the original version${edited > 1 ? 's pass' : ' passes'} too` : 'no existing test was edited', intent === 'refactor' ? { failures: items } : { asks: items });
     }
@@ -194,11 +226,11 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
         const bp = await before(p);
         if (!bp?.commands.test) { res.push(`\`${p.dir}\` had no test command before this PR`); continue; }
         if (!bp.ready) { blocked++; notChecked.push(`fail-to-pass for \`${p.dir}\`: the base branch does not install.`); continue; }
-        if (!(await oldSuite(p, bp)).ok) { blocked++; notChecked.push(`fail-to-pass for \`${p.dir}\`: tests were already failing on the base branch.`); continue; }
+        if (!holds(await oldSuite(p, bp), p.before)) { res.push('tests that failed on the old code pass now'); continue; }
         for (const f of live) { put(B, f.path, show(repo, head, f.path)); if (f.oldPath !== f.path) rmSync(join(B, f.oldPath), { force: true }); }
         const r = await run(B, p.dir, bp.commands.test);
         git(B, 'checkout', '-q', '--force', base); git(B, 'clean', '-fdq', '-e', 'node_modules', '-e', '.venv');
-        if (r.ok) (w === 'logic' ? fails : warns).push({ path: live[0].path, line: live[0].added[0]?.line ?? 1, what: `The new tests pass on the old code too, so they do not test this change: ${live.map((f) => '`' + f.path + '`').join(', ')}.`, fix: 'Assert the behaviour that is new. If nothing should change, label the PR `refactor`.' });
+        if (holds(r, p.before)) (w === 'logic' ? fails : warns).push({ path: live[0].path, line: live[0].added[0]?.line ?? 1, what: `The new tests pass on the old code too, so they do not test this change: ${live.map((f) => '`' + f.path + '`').join(', ')}.`, fix: 'Assert the behaviour that is new. If nothing should change, label the PR `refactor`.' });
         else res.push(MISSING.test(r.out) ? 'they fail on the old code, but only because the new code is missing there (weak evidence)' : 'they fail on the old code and pass on the new');
       }
       gate(id, title, fails.length ? 'fail' : blocked ? 'unknown' : warns.length ? 'warn' : res.length ? 'pass' : 'none', fails.length ? 'the evidence does not depend on the change' : blocked ? 'base branch is not healthy enough to compare' : [...new Set(res)].join('; ') || (warns.length ? 'needs a look' : 'nothing to compare'), { failures: fails, warnings: warns });
@@ -207,6 +239,13 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
 
     // 4. Break each changed line on purpose. Tests that stay green are not checking it.
     await mutation();
+    async function soonest(p) {
+      if (p.mutationTest || !(p.testMs > 3000)) return null;
+      const own = tests.filter((f) => f.status !== 'D' && projectDirFor(H, f.path) === p.dir).map((f) => (p.dir === '.' ? f.path : f.path.slice(p.dir.length + 1)));
+      const cmd = quickTests(p, own, (f) => readFileSync(join(H, p.dir, f), 'utf8')); if (!cmd) return null;
+      const r = await run(H, p.dir, cmd);
+      return holds(r, p.before) && r.ms < p.testMs * 0.7 ? { cmd, ms: r.ms } : null;
+    }
     async function mutation() {
       const id = 'mutation', title = 'Tests notice when changed lines break';
       if (!src.length) return gate(id, title, 'none', 'no source changed');
@@ -221,13 +260,16 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
         if (Date.now() > end) break;
         const p = projects.find((q) => q.dir === projectDirFor(H, x.path)), file = join(H, x.path), orig = readFileSync(file, 'utf8');
         x.before = orig.split('\n')[x.line - 1].trim();
+        if (p.quick === undefined) p.quick = await soonest(p);
         try {
           const mut = apply(orig, x); writeFileSync(file, mut); x.after = mut.split('\n')[x.line - 1].trim();
           // Code that does not compile proves nothing, so it is thrown away rather than counted as caught.
           if (!(await valid(p, x.path))) { invalid.push(x); continue; }
           const rel = p.dir === '.' ? x.path : x.path.slice(p.dir.length + 1);
           const cmd = p.mutationTest ? p.mutationTest.replaceAll('{file}', quote(rel)) : p.commands.test;
-          ((await run(H, p.dir, cmd, Math.max(10_000, p.testMs * 3 + 5000))).ok ? alive : killed).push(x);
+          // The tests that came with the change are the likeliest to notice, so a slow suite is only run in full if they do not.
+          if (p.quick && !holds(await run(H, p.dir, p.quick.cmd, p.quick.ms * 3 + 5000), p.before)) { killed.push(x); continue; }
+          (holds(await run(H, p.dir, cmd, Math.max(10_000, p.testMs * 3 + 5000)), p.before) ? alive : killed).push(x);
         } finally { writeFileSync(file, orig); }
       }
       const tried = killed.length + alive.length, score = tried ? killed.length / tried : 0, cut = chosen.length - tried - invalid.length;

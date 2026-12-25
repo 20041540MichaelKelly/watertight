@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { apply, bare, generate, mask, newNames, pick } from '../src/mutate.mjs';
 import { integrity } from '../src/integrity.mjs';
 import { detectProject, isSource, isTest, isUi, loadConfig } from '../src/detect.mjs';
-import { fresh } from '../src/gates.mjs';
+import { failing, fresh, holds, quickTests } from '../src/gates.mjs';
 import { parseHunks } from '../src/git.mjs';
 import { annotations, markdown } from '../src/report.mjs';
 
@@ -64,6 +64,7 @@ test('python: what the tests need is found wherever the project lists it', () =>
   const P = '[project]\nname = "x"\n';
   assert.match(cmd({ 'pyproject.toml': P + '[dependency-groups]\ndev = [\n  "ruff",\n]\ntests = ["pytest"]\ndocs = ["sphinx"]\n' }), /venv \.venv .*pip>=25\.1.*--group dev --group tests -e \. pytest$/);
   assert.match(cmd({ 'pyproject.toml': P + '[project.optional-dependencies]\ntest = ["pytest"]\nhttp2 = ["h2"]\n' }), /-e '\.\[test\]' pytest$/);
+  assert.match(cmd({ 'pyproject.toml': P + 'optional-dependencies.tests = [\n  "pytest",\n]\n' }), /-e '\.\[tests\]' pytest$/);
   assert.match(cmd({ 'setup.py': '', 'requirements/tests.txt': 'pytest' }), /-r requirements\/tests\.txt -e \. pytest$/);
   assert.match(cmd({ 'pyproject.toml': P + '[tool.x]\ntest = ["a"]\n' }), /--system-site-packages .*-q -e \.$/);
   rmSync(dir, { recursive: true, force: true });
@@ -77,6 +78,21 @@ test('new functions are found by name, and edited ones are not new', () => {
   assert.deepEqual(n('a.go', 'func (r *Router) Omit(v bool) *Router {\n\treturn r\n}'), ['Omit']); assert.deepEqual(n('a.py', 'async def go(x):'), ['go']);
   assert.deepEqual(n('a.ts', 'export const pay = async (x) => x;\n  static make(a: string): B {\n  if (a) {\n// function no() {'), ['pay', 'make']);
   assert.deepEqual(n('a.ts', 'export function fee(n: number | null) {', 'export function fee(n: number) {'), []);
+});
+test('a run is as good as the one before it if only the same tests fail', () => {
+  const r = (out, more = {}) => ({ ok: false, timedOut: false, out, ...more });
+  const was = 'FAILED tests/a.py::test_x[1] - AssertionError: 3 != 4\n1 failed, 9 passed in 1.2s\n';
+  assert.ok(holds(r('FAILED tests/a.py::test_x[1] - KeyError\n1 failed, 9 passed in 3.4s\n'), was));
+  assert.ok(!holds(r('FAILED tests/a.py::test_x[1] - KeyError\nFAILED tests/a.py::test_y - E\n'), was));
+  assert.ok(!holds(r('INTERNALERROR> crashed before any test ran\n'), was)); assert.ok(!holds(r(was, { timedOut: true }), was)); assert.ok(!holds(r(was), undefined)); assert.ok(holds(r('', { ok: true }), undefined));
+  assert.ok(holds(r('--- FAIL: TestA (0.20s)\nFAIL\tex.com/a\t0.3s\n'), '--- FAIL: TestA (0.01s)\nFAIL\tex.com/a\t0.1s\n')); assert.ok(!holds(r('--- FAIL: TestA (0.20s)\n--- FAIL: TestB (0.20s)\n'), '--- FAIL: TestA (0.01s)\n'));
+  assert.equal(failing('not ok 3 - a\nok 4 - b\n').size, 1);
+});
+test('the tests a change touches can be run by themselves, where the way to ask is known', () => {
+  const go = { kind: 'go', commands: { test: 'go test ./...' } }, node = (script) => ({ kind: 'node', script, commands: { test: 'npm run -s test' } });
+  assert.equal(quickTests(go, ['a/x_test.go'], () => 'func TestA(t *testing.T) {}\nfunc TestB(t *testing.T) {}\nfunc help() {}'), "go test -run '^(TestA|TestB)$' './a'");
+  assert.equal(quickTests({ kind: 'python', commands: { test: 'python3 -m pytest -q' } }, ['tests/test_a.py'], () => ''), "python3 -m pytest -q 'tests/test_a.py'");
+  assert.equal(quickTests(node('vitest'), ['a.test.ts'], () => ''), "npx --no-install vitest run 'a.test.ts'"); assert.equal(quickTests(node('xo && ava'), ['test.js'], () => ''), null); assert.equal(quickTests(go, [], () => ''), null);
 });
 test('only new complaints count: moved lines, times and downloads do not', () => {
   const was = 'go: downloading x v1\n/w/base/a.js:3:1 unused b\nFound 1 error.\n1.23s';
