@@ -71,6 +71,13 @@ test('a comment, a type or a renamed test is not asked for new evidence', async 
   const gone = await pr({ ...BASE, 'fee.js': FEE, 'fee.test.js': GOOD }, { 'fee.js': FEE.replace('  if (n > 100) {\n    return n - 10;\n  }\n', ''), 'fee.test.js': t(`assert.equal(fee(5), 5);`) });
   assert.equal(gone.g.failtopass.status, 'fail', 'taking logic away is a change');
 });
+test('a new function whose test is empty is stopped, and a change with nothing to pin down is shown to a person', async () => {
+  const base = { ...BASE, 'fee.js': 'export const NAME = "fee";\nexport const fee = (n) => n;\n' };
+  const empty = await pr(base, { 'fee.js': base['fee.js'] + 'export function label(o) {\n  return o.name;\n}\n', 'fee.test.js': base['fee.test.js'] + "test('label', () => { /* TODO */ });\n" });
+  assert.equal(empty.g.failtopass.status, 'fail', JSON.stringify(empty.g.failtopass));
+  const word = await pr(base, { 'fee.js': base['fee.js'].replace('"fee"', '"charge"'), 'fee.test.js': base['fee.test.js'].replace("test('", "test('the ") });
+  assert.equal(word.g.failtopass.status, 'warn', JSON.stringify(word.g.failtopass)); assert.equal(word.g.failtopass.warnings.length, 1);
+});
 test('a linter that rewrites files does not change what is judged', async () => {
   const fix = `import fs from 'node:fs'; fs.writeFileSync('fee.js', 'export const fee = () => 0;\\n');`;
   const r = await pr({ ...BASE, 'package.json': JSON.stringify({ name: 'x', type: 'module', scripts: { test: 'node --test', lint: 'node fix.config.js' } }), 'fix.config.js': fix }, { 'fee.js': FEE, 'fee.test.js': GOOD });

@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { changes, git, show } from './git.mjs';
 import { applyOverrides, detectProject, isSource, isTest, isUi, loadConfig, projectDirFor } from './detect.mjs';
 import { integrity } from './integrity.mjs';
-import { apply, generate, pick } from './mutate.mjs';
+import { apply, bare, generate, newNames, pick } from './mutate.mjs';
 import { compareViews, findChrome, httpProbe, openChrome, pageProbe, withApp } from './probe.mjs';
 import { callAll, candidates, functionsIn, grid, langOf, literals, pyList, showCall, siblings } from './behaviour.mjs';
 import { parseSpec, matches } from './spec.mjs';
@@ -161,10 +161,19 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
     // Raw bytes, so snapshots and binary fixtures survive the round trip.
     function putRaw(root, ref, p) { mkdirSync(dirname(join(root, p)), { recursive: true }); git(root, 'checkout', '-q', ref, '--', p); git(root, 'reset', '-q', '--', p); }
 
-    // Whether any line added or taken away could do something. A line the author excluded still counts.
-    function logic() {
+    // What the source changes amount to: 'words' for comments alone, 'logic' for anything a test could be asked to pin down
+    // (a condition, a number, a new function), and 'code' for the rest, such as a type or a renamed option.
+    function weight() {
+      if (removedSrc.length) return 'logic';
       const does = (path, text, lines) => { const g = generate(path, text, lines); return g.byLine.length || g.ignored.length; };
-      return removedSrc.length || src.some((f) => does(f.path, show(repo, head, f.path), f.added.map((l) => l.line)) || f.status !== 'A' && does(f.oldPath, show(repo, base, f.oldPath), f.gone));
+      let most = 'words';
+      for (const f of src) {
+        const now = show(repo, head, f.path), was = f.status === 'A' ? '' : show(repo, base, f.oldPath), added = f.added.map((l) => l.line), lang = /\.py$/.test(f.path) ? 'py' : /\.go$/.test(f.path) ? 'go' : 'js';
+        if (was && bare(now, lang) === bare(was, lang)) continue;
+        if (does(f.path, now, added) || was && does(f.oldPath, was, f.gone) || newNames(f.path, now, added, was).length) return 'logic';
+        most = 'code';
+      }
+      return most;
     }
 
     // 3. The tests know about this change: they must fail when only the code is taken away.
@@ -174,7 +183,7 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       if (intent === 'refactor') return gate(id, title, 'none', 'judged as a refactor');
       if (!C.failToPass) return gate(id, title, 'none', 'turned off in config');
       if (!src.length && !removedSrc.length) return gate(id, title, 'none', 'no source changed');
-      if (!logic()) return gate(id, title, 'none', 'only comments, types or text changed, so there is nothing new to test');
+      const w = weight(); if (w === 'words') return gate(id, title, 'none', 'only comments changed, so there is nothing new to test');
       if (!green) return gate(id, title, 'unknown', 'blocked: tests must pass first');
       const res = [], fails = [], warns = []; let blocked = 0;
       for (const p of projects) {
@@ -189,7 +198,7 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
         for (const f of live) { put(B, f.path, show(repo, head, f.path)); if (f.oldPath !== f.path) rmSync(join(B, f.oldPath), { force: true }); }
         const r = await run(B, p.dir, bp.commands.test);
         git(B, 'checkout', '-q', '--force', base); git(B, 'clean', '-fdq', '-e', 'node_modules', '-e', '.venv');
-        if (r.ok) fails.push({ path: live[0].path, line: live[0].added[0]?.line ?? 1, what: `The new tests pass on the old code too, so they do not test this change: ${live.map((f) => '`' + f.path + '`').join(', ')}.`, fix: 'Assert the behaviour that is new. If nothing should change, label the PR `refactor`.' });
+        if (r.ok) (w === 'logic' ? fails : warns).push({ path: live[0].path, line: live[0].added[0]?.line ?? 1, what: `The new tests pass on the old code too, so they do not test this change: ${live.map((f) => '`' + f.path + '`').join(', ')}.`, fix: 'Assert the behaviour that is new. If nothing should change, label the PR `refactor`.' });
         else res.push(MISSING.test(r.out) ? 'they fail on the old code, but only because the new code is missing there (weak evidence)' : 'they fail on the old code and pass on the new');
       }
       gate(id, title, fails.length ? 'fail' : blocked ? 'unknown' : warns.length ? 'warn' : res.length ? 'pass' : 'none', fails.length ? 'the evidence does not depend on the change' : blocked ? 'base branch is not healthy enough to compare' : [...new Set(res)].join('; ') || (warns.length ? 'needs a look' : 'nothing to compare'), { failures: fails, warnings: warns });

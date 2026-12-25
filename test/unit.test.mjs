@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { apply, generate, mask, pick } from '../src/mutate.mjs';
+import { apply, bare, generate, mask, newNames, pick } from '../src/mutate.mjs';
 import { integrity } from '../src/integrity.mjs';
 import { detectProject, isSource, isTest, isUi, loadConfig } from '../src/detect.mjs';
 import { fresh } from '../src/gates.mjs';
@@ -67,6 +67,16 @@ test('python: what the tests need is found wherever the project lists it', () =>
   assert.match(cmd({ 'setup.py': '', 'requirements/tests.txt': 'pytest' }), /-r requirements\/tests\.txt -e \. pytest$/);
   assert.match(cmd({ 'pyproject.toml': P + '[tool.x]\ntest = ["a"]\n' }), /--system-site-packages .*-q -e \.$/);
   rmSync(dir, { recursive: true, force: true });
+});
+test('a change of words is told from a change of code', () => {
+  assert.equal(bare('// a\nf("//x"); // b\n', 'js'), 'f("//x");'); assert.equal(bare('/* a\nb */ f(1)\n', 'js'), 'f(1)'); assert.notEqual(bare('x = `// a`', 'js'), bare('x = `// b`', 'js'));
+  assert.equal(bare('# a\ndef f():\n    return "#1"  # b\n', 'py'), 'def f():\n    return "#1"'); assert.notEqual(bare('if a:\n  b()\nc()', 'py'), bare('if a:\n  b()\n  c()', 'py'));
+});
+test('new functions are found by name, and edited ones are not new', () => {
+  const n = (path, src, old = '') => newNames(path, src, src.split('\n').map((_, i) => i + 1), old);
+  assert.deepEqual(n('a.go', 'func (r *Router) Omit(v bool) *Router {\n\treturn r\n}'), ['Omit']); assert.deepEqual(n('a.py', 'async def go(x):'), ['go']);
+  assert.deepEqual(n('a.ts', 'export const pay = async (x) => x;\n  static make(a: string): B {\n  if (a) {\n// function no() {'), ['pay', 'make']);
+  assert.deepEqual(n('a.ts', 'export function fee(n: number | null) {', 'export function fee(n: number) {'), []);
 });
 test('only new complaints count: moved lines, times and downloads do not', () => {
   const was = 'go: downloading x v1\n/w/base/a.js:3:1 unused b\nFound 1 error.\n1.23s';

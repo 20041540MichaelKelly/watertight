@@ -4,9 +4,10 @@
 const langOf = (path) => /\.py$/.test(path) ? 'py' : /\.go$/.test(path) ? 'go' : 'js';
 
 // Same-length copy of the source where non-code characters become \u0001.
-export function mask(src, lang) {
+export function mask(src, lang, { strings = true } = {}) {
   const o = src.split('');
   const blank = (a, b) => { for (let k = a; k < b && k < o.length; k++) if (o[k] !== '\n') o[k] = '\u0001'; };
+  const text = strings ? blank : () => {};
   const code = (i, stop) => {
     let depth = 0, prev = '';
     while (i < src.length) {
@@ -15,28 +16,28 @@ export function mask(src, lang) {
       if (stop && c === '}') { if (depth === 0) return i; depth--; }
       if (lang === 'py' ? c === '#' : two === '//') { let e = src.indexOf('\n', i); if (e < 0) e = src.length; blank(i, e); i = e; continue; }
       if (lang !== 'py' && two === '/*') { let e = src.indexOf('*/', i + 2); e = e < 0 ? src.length : e + 2; blank(i, e); i = e; continue; }
-      if (lang === 'py' && (three === '"""' || three === "'''")) { let e = src.indexOf(three, i + 3); e = e < 0 ? src.length : e + 3; blank(i, e); i = e; prev = '"'; continue; }
-      if (c === '`' && lang === 'go') { let e = src.indexOf('`', i + 1); e = e < 0 ? src.length : e + 1; blank(i, e); i = e; prev = '"'; continue; }
+      if (lang === 'py' && (three === '"""' || three === "'''")) { let e = src.indexOf(three, i + 3); e = e < 0 ? src.length : e + 3; text(i, e); i = e; prev = '"'; continue; }
+      if (c === '`' && lang === 'go') { let e = src.indexOf('`', i + 1); e = e < 0 ? src.length : e + 1; text(i, e); i = e; prev = '"'; continue; }
       if (c === '`' && lang === 'js') {
         let j = i + 1, from = i;
         while (j < src.length && src[j] !== '`') {
           if (src[j] === '\\') { j += 2; continue; }
-          if (src[j] === '$' && src[j + 1] === '{') { blank(from, j + 2); j = code(j + 2, true); from = j; }
+          if (src[j] === '$' && src[j + 1] === '{') { text(from, j + 2); j = code(j + 2, true); from = j; }
           j++;
         }
-        blank(from, j + 1); i = j + 1; prev = '"'; continue;
+        text(from, j + 1); i = j + 1; prev = '"'; continue;
       }
       if (c === '"' || c === "'") {
         let j = i + 1;
         while (j < src.length && src[j] !== c && src[j] !== '\n') j += src[j] === '\\' ? 2 : 1;
         // An apostrophe in JSX text ("don't") has no partner on the line: treat it as plain text.
         if (src[j] !== c) { i++; continue; }
-        blank(i, j + 1); i = j + 1; prev = '"'; continue;
+        text(i, j + 1); i = j + 1; prev = '"'; continue;
       }
       if (lang === 'js' && c === '/' && (prev === '' || /[=(,:;!&|?{}[\n]/.test(prev)) && !/[\s>]/.test(src[i + 1] ?? ' ')) {
         let j = i + 1, cls = false;
         while (j < src.length && src[j] !== '\n' && (cls || src[j] !== '/')) { if (src[j] === '\\') j++; else if (src[j] === '[') cls = true; else if (src[j] === ']') cls = false; j++; }
-        if (src[j] === '/') { blank(i, j + 1); i = j + 1; prev = '"'; continue; }
+        if (src[j] === '/') { text(i, j + 1); i = j + 1; prev = '"'; continue; }
       }
       if (/\S/.test(c)) prev = c;
       i++;
@@ -45,6 +46,16 @@ export function mask(src, lang) {
   };
   code(0, false);
   return o.join('');
+}
+
+// The code without its comments, for telling a change of words from a change of behaviour.
+export const bare = (src, lang) => mask(src, lang, { strings: false }).replaceAll('\u0001', ' ').split('\n').map((l) => (lang === 'py' ? l.trimEnd() : l.trim())).filter((l) => l.trim()).join('\n');
+
+const DECLARES = [/\b(?:func|function\*?|def|class)\s+(?:\([^)]*\)\s*)?([A-Za-z_$][\w$]*)/, /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=.*=>/, /^\s*(?:(?:public|private|protected|static|async|override)\s+)*(?!(?:if|for|while|switch|catch|return|else|do|try|with|function)\b)([A-Za-z_$#][\w$]*)\s*\([^;]*\)\s*(?::[^={]+)?\{/];
+/** Names of functions and classes on these lines that the old text did not have. */
+export function newNames(path, src, lines, old) {
+  const ml = mask(src, langOf(path)).split('\n');
+  return lines.map((n) => DECLARES.map((r) => r.exec(ml[n - 1] ?? '')?.[1]).find(Boolean)).filter((n) => n && !new RegExp(`(?<![\\w$])${n.replace(/[$]/g, '\\$')}(?![\\w$])`).test(old));
 }
 
 const SWAPS = [
