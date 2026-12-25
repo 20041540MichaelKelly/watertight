@@ -3,6 +3,7 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileS
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { git } from './git.mjs';
+import { leaveNothing } from './exec.mjs';
 import { prove } from './gates.mjs';
 import { annotations, markdown } from './report.mjs';
 
@@ -42,6 +43,7 @@ if (cmd === 'init') {
     mkdirSync(out, { recursive: true });
     // Read before any PR code runs, so that code cannot rewrite the examples it is judged against.
     const spec = opt.spec && existsSync(opt.spec) ? (/\.json$/.test(opt.spec) ? JSON.parse(readFileSync(opt.spec, 'utf8')) : { source: opt.spec, text: readFileSync(opt.spec, 'utf8') }) : null;
+    leaveNothing(() => git(repo, 'worktree', 'prune'));
     const r = await prove({ repo, spec, base: opt.base ?? 'origin/main', head: opt.head ?? 'HEAD', intent: opt.refactor || process.env.WATERTIGHT_REFACTOR === 'true' ? 'refactor' : 'change', outDir: out, log: (s) => console.log(s) });
     const md = markdown(r);
     writeFileSync(join(out, 'report.json'), JSON.stringify(r, null, 2)); writeFileSync(join(out, 'report.md'), md);

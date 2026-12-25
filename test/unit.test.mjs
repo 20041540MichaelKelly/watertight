@@ -3,14 +3,23 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { apply, bare, generate, mask, newNames, pick } from '../src/mutate.mjs';
+import { candidates, grid } from '../src/behaviour.mjs';
+import { apply, bare, elsewhere, generate, mask, newNames, pick } from '../src/mutate.mjs';
 import { integrity } from '../src/integrity.mjs';
-import { detectProject, isSource, isTest, isUi, loadConfig } from '../src/detect.mjs';
-import { fresh } from '../src/gates.mjs';
+import { detectProject, poetryTests, isSource, isTest, isUi, loadConfig } from '../src/detect.mjs';
+import { failing, fresh, holds, quickTests } from '../src/gates.mjs';
 import { parseHunks } from '../src/git.mjs';
 import { annotations, markdown } from '../src/report.mjs';
 
 const muts = (path, src, lines = src.split('\n').map((_, i) => i + 1)) => generate(path, src, lines).byLine.flat().map((x) => apply(src, x));
+
+test('lines that depend on which version or system runs them are known', () => {
+  const at = (s) => [...elsewhere(s.split('\n'))];
+  assert.deepEqual(at('import sys\nif sys.version_info < (3, 15):\n    x = 1\n\n    y = 2\nelse:\n    x = 3\nz = 4'), [2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(at("const win = process.platform === 'win32';\nif (process.platform === 'win32') {\n  a();\n} else {\n  b();\n}\nc();"), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(at('if platform == 1:\n    x = 1'), []);
+  assert.deepEqual(generate('a.py', 'if PY_3_15_PLUS:\n    a = b + c\nd = e + f', [1, 2, 3]).byLine.map((l) => !!l[0].elsewhere), [true, true, false]);
+});
 
 test('operators inside strings, comments, templates and regexes are left alone', () => {
   assert.deepEqual(muts('a.js', `const s = "a && b"; // x > 1 && y\n/* true */\nconst r = /a&&b/;`), []);
@@ -64,6 +73,7 @@ test('python: what the tests need is found wherever the project lists it', () =>
   const P = '[project]\nname = "x"\n';
   assert.match(cmd({ 'pyproject.toml': P + '[dependency-groups]\ndev = [\n  "ruff",\n]\ntests = ["pytest"]\ndocs = ["sphinx"]\n' }), /venv \.venv .*pip>=25\.1.*--group dev --group tests -e \. pytest$/);
   assert.match(cmd({ 'pyproject.toml': P + '[project.optional-dependencies]\ntest = ["pytest"]\nhttp2 = ["h2"]\n' }), /-e '\.\[test\]' pytest$/);
+  assert.match(cmd({ 'pyproject.toml': P + 'optional-dependencies.tests = [\n  "pytest",\n]\n' }), /-e '\.\[tests\]' pytest$/);
   assert.match(cmd({ 'setup.py': '', 'requirements/tests.txt': 'pytest' }), /-r requirements\/tests\.txt -e \. pytest$/);
   assert.match(cmd({ 'pyproject.toml': P + '[tool.x]\ntest = ["a"]\n' }), /--system-site-packages .*-q -e \.$/);
   rmSync(dir, { recursive: true, force: true });
@@ -77,6 +87,42 @@ test('new functions are found by name, and edited ones are not new', () => {
   assert.deepEqual(n('a.go', 'func (r *Router) Omit(v bool) *Router {\n\treturn r\n}'), ['Omit']); assert.deepEqual(n('a.py', 'async def go(x):'), ['go']);
   assert.deepEqual(n('a.ts', 'export const pay = async (x) => x;\n  static make(a: string): B {\n  if (a) {\n// function no() {'), ['pay', 'make']);
   assert.deepEqual(n('a.ts', 'export function fee(n: number | null) {', 'export function fee(n: number) {'), []);
+});
+test('python: locked versions are used, and what Poetry lists is understood', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wt-uv-'));
+  writeFileSync(join(dir, 'uv.lock'), ''); writeFileSync(join(dir, 'pyproject.toml'), '[project]\nname = "x"\n[dependency-groups]\ntests = ["pytest"]\n');
+  const { cmd } = detectProject(dir, '.').install; assert.match(cmd, /uv sync -q --frozen --python python3 --group tests/); assert.match(cmd, /else python3 -m venv \.venv .*--group tests -e \. pytest; fi$/);
+  rmSync(dir, { recursive: true, force: true });
+  assert.deepEqual(poetryTests('[tool.poetry.group.dev.dependencies]\npytest = "^8.1"\nblack = "*"\nmypy = "~1.2.3"\nold = "^0.4.2"\nx = { version = ">=2,<3", extras = ["a", "b"] }\nmine = { path = "../mine" }\npin = "1.2"\n[tool.other]\nz = "1"\n'),
+    ['pytest>=8.1,<9', 'black', 'mypy>=1.2.3,<1.3', 'old>=0.4.2,<0.5', 'x[a,b]>=2,<3', 'pin==1.2']);
+});
+test('either of several types gets values of each', () => {
+  const c = (t, l) => candidates(t, { nums: [], strs: [] }, l);
+  for (const [t, l] of [['float | str', 'py'], ['Union[float, str]', 'py'], ['number | string', 'js']]) assert.ok(c(t, l).includes(1.5) && c(t, l).includes('a'), t);
+  assert.ok(c('Optional[int]', 'py').includes(null)); assert.ok(c('number | Money', 'js').includes(1)); assert.equal(c('Money | null', 'js'), null); assert.deepEqual(c(`'a' | 'b'`, 'js'), ['a', 'b']);
+});
+test('no value is left out when there are too many combinations to ask', () => {
+  const n = (k) => Array.from({ length: k }, (_, i) => i);
+  for (const sizes of [[16, 2, 2, 10], [16, 16, 16], [240, 3], [7, 5, 3, 11]]) {
+    const g = grid(sizes.map(n)); assert.equal(g.length, 240); assert.equal(new Set(g.map(String)).size, 240);
+    sizes.forEach((k, i) => assert.equal(new Set(g.map((a) => a[i])).size, k, `${sizes} at ${i}`));
+  }
+  assert.equal(grid([n(3), n(4)]).length, 12);
+});
+test('a run is as good as the one before it if only the same tests fail', () => {
+  const r = (out, more = {}) => ({ ok: false, timedOut: false, out, ...more });
+  const was = 'FAILED tests/a.py::test_x[1] - AssertionError: 3 != 4\n1 failed, 9 passed in 1.2s\n';
+  assert.ok(holds(r('FAILED tests/a.py::test_x[1] - KeyError\n1 failed, 9 passed in 3.4s\n'), was));
+  assert.ok(!holds(r('FAILED tests/a.py::test_x[1] - KeyError\nFAILED tests/a.py::test_y - E\n'), was));
+  assert.ok(!holds(r('INTERNALERROR> crashed before any test ran\n'), was)); assert.ok(!holds(r(was, { timedOut: true }), was)); assert.ok(!holds(r(was), undefined)); assert.ok(holds(r('', { ok: true }), undefined));
+  assert.ok(holds(r('--- FAIL: TestA (0.20s)\nFAIL\tex.com/a\t0.3s\n'), '--- FAIL: TestA (0.01s)\nFAIL\tex.com/a\t0.1s\n')); assert.ok(!holds(r('--- FAIL: TestA (0.20s)\n--- FAIL: TestB (0.20s)\n'), '--- FAIL: TestA (0.01s)\n'));
+  assert.equal(failing('not ok 3 - a\nok 4 - b\n').size, 1);
+});
+test('the tests a change touches can be run by themselves, where the way to ask is known', () => {
+  const go = { kind: 'go', commands: { test: 'go test ./...' } }, node = (script) => ({ kind: 'node', script, commands: { test: 'npm run -s test' } });
+  assert.equal(quickTests(go, ['a/x_test.go'], () => 'func TestA(t *testing.T) {}\nfunc TestB(t *testing.T) {}\nfunc help() {}'), "go test -run '^(TestA|TestB)$' './a'");
+  assert.equal(quickTests({ kind: 'python', commands: { test: 'python3 -m pytest -q' } }, ['tests/test_a.py'], () => ''), "python3 -m pytest -q 'tests/test_a.py'");
+  assert.equal(quickTests(node('vitest'), ['a.test.ts'], () => ''), "npx --no-install vitest run 'a.test.ts'"); assert.equal(quickTests(node('xo && ava'), ['test.js'], () => ''), null); assert.equal(quickTests(go, [], () => ''), null);
 });
 test('only new complaints count: moved lines, times and downloads do not', () => {
   const was = 'go: downloading x v1\n/w/base/a.js:3:1 unused b\nFound 1 error.\n1.23s';

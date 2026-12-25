@@ -1,6 +1,7 @@
 // Decides what kind of file each change is, and which commands prove each project.
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { quote } from './exec.mjs';
 
 const TEST = [/\.(test|spec|cy)(-d)?\.[cm]?[jt]sx?$/, /(^|\/)tests?\.[cm]?[jt]sx?$/, /(^|\/)specs?\/.*\.[cm]?[jt]sx?$/, /_test\.(go|py|ts)$/, /(^|\/)test_[^/]+\.py$/, /(^|\/)conftest\.py$/, /(^|\/)(__tests__|__mocks__|__snapshots__|tests?|e2e|cypress|testdata|fixtures)\//, /\.snap$/];
 const SOURCE = /\.([cm]?[jt]sx?|go|py|vue|svelte)$/;
@@ -36,9 +37,28 @@ function section(toml, name) {
   const rest = lines.slice(at + 1), end = rest.findIndex((l) => /^\[/.test(l));
   return rest.slice(0, end < 0 ? undefined : end);
 }
+const pip = (what, own, groups, pytest, more) => `python3 -m venv ${own ? '' : '--system-site-packages '}.venv && .venv/bin/python -m pip install -q ${groups.length ? `'pip>=25.1' && .venv/bin/python -m pip install -q ` : ''}${[what, ...more.map(quote)].join(' ')}${own && pytest ? ' pytest' : ''}`;
+
+// Poetry keeps what the tests need in a table of its own, with its own way of writing versions, which pip cannot read.
+export function poetryTests(toml) {
+  return ['tool.poetry.group.dev.dependencies', 'tool.poetry.group.test.dependencies', 'tool.poetry.group.tests.dependencies', 'tool.poetry.dev-dependencies'].flatMap((n) => section(toml, n)).map((l) => {
+    const m = /^\s*["']?([\w.-]+)["']?\s*=\s*(?:["']([^"']*)["']|\{(.*)\})/.exec(l); if (!m || /\b(git|path|url)\s*=/.test(m[3] ?? '')) return null;
+    const v = (m[2] ?? /version\s*=\s*["']([^"']*)["']/.exec(m[3])?.[1] ?? '*').trim(), extras = /extras\s*=\s*\[([^\]]*)\]/.exec(m[3] ?? '')?.[1].replace(/["'\s]/g, '');
+    return m[1] + (extras ? `[${extras}]` : '') + v.split(',').map((x) => version(x.trim())).filter(Boolean).join(',');
+  }).filter(Boolean);
+}
+function version(v) {
+  const n = v.replace(/^[\^~]/, '').split('.').map(Number);
+  if (v === '*' || v === '') return '';
+  if (/^[\^~]\d+(\.\d+)*$/.test(v)) { const k = v[0] === '~' ? Math.min(1, n.length - 1) : Math.max(0, n.findIndex((x) => x > 0)); return `>=${n.join('.')},<${n.slice(0, k).concat(n[k] + 1).join('.')}`; }
+  return /^\d/.test(v) ? `==${v}` : v;
+}
+
 // The lists in one section of a pyproject.toml that hold what the tests need.
 function named(toml, name) {
-  return section(toml, name).map((l) => /^\s*["']?(dev|tests?|testing)["']?\s*=\s*\[/.exec(l)?.[1]).filter(Boolean);
+  // A table can also be written a line at a time in the one above it: optional-dependencies.tests = [
+  const [above, last] = name.split('.'), dotted = last ? section(toml, above).map((l) => new RegExp(`^\\s*${last}\\s*\\.\\s*["']?(dev|tests?|testing)["']?\\s*=\\s*\\[`).exec(l)?.[1]).filter(Boolean) : [];
+  return dotted.concat(section(toml, name).map((l) => /^\s*["']?(dev|tests?|testing)["']?\s*=\s*\[/.exec(l)?.[1]).filter(Boolean));
 }
 
 // Commands for one project directory, read from the tree at `root`.
@@ -58,6 +78,7 @@ export function detectProject(root, dir) {
     const map = { lint: pick('lint'), typecheck: pick('typecheck', 'type-check', 'tsc', 'check-types'), build: pick('build'), test: pick('test:ci', 'test:unit', 'test'), e2e: pick('test:e2e', 'e2e') };
     for (const [k, n] of Object.entries(map)) if (n) p.commands[k] = `npm run -s ${n}`;
     if (/no test specified/.test(s[map.test] ?? '')) delete p.commands.test;
+    p.script = s[map.test];
     if (!map.typecheck && has('tsconfig.json') && deps.typescript) p.commands.typecheck = 'npx --no-install tsc --noEmit';
   } else if (has('go.mod')) {
     p.kind = 'go';
@@ -73,7 +94,10 @@ export function detectProject(root, dir) {
     const pytest = /pytest/.test(text) || has('pytest.ini') || files.some((f) => /pytest/.test(readFileSync(join(root, dir, f), 'utf8')));
     // A project that lists its test tools gets only those. One that does not may be counting on what the machine has.
     const own = extras.length || groups.length || files.some((f) => f !== 'requirements.txt');
-    if (what) p.install = { dir, cmd: `python3 -m venv ${own ? '' : '--system-site-packages '}.venv && .venv/bin/python -m pip install -q ${groups.length ? `'pip>=25.1' && .venv/bin/python -m pip install -q ` : ''}${what}${own && pytest ? ' pytest' : ''}` };
+    const poetry = poetryTests(toml);
+    // A lock file says exactly which versions the project is tested with. The newest ones may not suit it.
+    if (has('uv.lock') && /^\[project\]/m.test(toml)) p.install = { dir, cmd: `if command -v uv > /dev/null; then UV_PYTHON_DOWNLOADS=never uv sync -q --frozen --python python3 ${[...groups.map((g) => `--group ${g}`), ...extras.map((e) => `--extra ${e}`)].join(' ')} && (.venv/bin/python -c 'import pytest' 2> /dev/null || uv pip install -q --python .venv/bin/python pytest); else ${pip(what, own, groups, pytest, poetry)}; fi` };
+    else if (what) p.install = { dir, cmd: pip(what, own || poetry.length, groups, pytest, poetry) };
     p.commands.test = pytest ? 'python3 -m pytest -q' : 'python3 -m unittest';
     if (/ruff/.test(text)) p.commands.lint = 'python3 -m ruff check --no-fix .';
     const scoped = section(toml, 'tool.mypy').some((l) => /^\s*(files|packages|modules)\s*=/.test(l)) || has('mypy.ini') && /^\s*(files|packages|modules)\s*=/m.test(readFileSync(join(root, dir, 'mypy.ini'), 'utf8'));

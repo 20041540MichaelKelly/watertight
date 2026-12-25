@@ -1,7 +1,7 @@
 // Each test builds a real git repo, opens a "PR", and runs the whole gate on it.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -41,16 +41,32 @@ test('tests that run the code without checking it fail', async () => {
   assert.equal(r.verdict, 'fail'); assert.equal(r.g.tests.status, 'pass'); assert.equal(r.g.mutation.status, 'fail');
   assert.equal(r.g.failtopass.status, 'fail'); assert.ok(r.g.mutation.failures[0].before);
 });
+test('a branch for another system is not held against the tests', async () => {
+  const body = 'export const fee = (n) => {\n  if (process.platform === "os/2") {\n    return n * 3;\n  }\n  if (n > 100) {\n    return n - 10;\n  }\n  return n;\n};\n';
+  const r = await pr(BASE, { 'fee.js': body, 'fee.test.js': GOOD });
+  assert.equal(r.g.mutation.status, 'pass', JSON.stringify(r.g.mutation)); assert.equal(r.g.mutation.stats.survived, 0);
+  assert.ok(r.notChecked.some((x) => /fee\.js:3 depends on which version or system/.test(x)), JSON.stringify(r.notChecked));
+});
 test('a failing test is reported and later checks are blocked, not passed', async () => {
   const r = await pr(BASE, { 'fee.js': 'export const fee = (n) => n + 1;\n' });
   assert.equal(r.verdict, 'fail'); assert.match(r.g.tests.failures[0].output, /6 !== 5/); assert.equal(r.g.mutation.status, 'unknown');
 });
-test('what was already failing is not blamed on the change, and proves nothing either', async () => {
+test('one test that was already red does not hide the rest', async () => {
   const old = { ...BASE, 'old.test.js': `import test from 'node:test'; test('old', () => { throw new Error('red for weeks'); });` };
   const r = await pr(old, { 'fee.js': FEE, 'fee.test.js': GOOD });
-  assert.equal(r.verdict, 'inconclusive'); assert.equal(r.g.tests.status, 'unknown'); assert.match(r.g.tests.summary, /already fail/); assert.match(r.g.tests.warnings[0].output, /red for weeks/);
+  assert.equal(r.g.tests.status, 'warn', JSON.stringify(r.g.tests)); assert.match(r.g.tests.warnings[0].what, /already failing/); assert.match(r.g.tests.warnings[0].output, /old/);
+  assert.equal(r.g.failtopass.status, 'pass', JSON.stringify(r.g.failtopass)); assert.equal(r.g.mutation.status, 'pass', JSON.stringify(r.g.mutation)); assert.notEqual(r.verdict, 'inconclusive');
+  const weak = await pr(old, { 'fee.js': FEE, 'fee.test.js': t(`assert.equal(fee(5), 5);`) });
+  assert.equal(weak.verdict, 'fail'); assert.equal(weak.g.mutation.status, 'fail');
   const worse = await pr(old, { 'fee.js': 'export const fee = (n) => n + 1;\n' });
   assert.equal(worse.verdict, 'fail'); assert.match(worse.g.tests.failures[0].what, /makes more of it fail/); assert.doesNotMatch(worse.g.tests.failures[0].output, /old/);
+  const mended = await pr({ ...BASE, 'fee.js': 'export const fee = (n) => n + 1;\n', 'fee.test.js': GOOD }, { 'fee.js': FEE, 'other.test.js': GOOD });
+  assert.equal(mended.g.failtopass.status, 'pass', JSON.stringify(mended.g.failtopass)); assert.match(mended.g.failtopass.summary, /failed on the old code pass now/);
+});
+test('a red suite that does not say which tests failed proves nothing', async () => {
+  const base = { ...BASE, 'package.json': JSON.stringify({ name: 'x', type: 'module', scripts: { test: 'node quiet.config.js' } }), 'quiet.config.js': 'process.exit(1);\n' };
+  const r = await pr(base, { 'fee.js': FEE, 'fee.test.js': GOOD });
+  assert.equal(r.verdict, 'inconclusive'); assert.equal(r.g.tests.status, 'unknown'); assert.match(r.g.tests.summary, /already fail/);
 });
 test('a lint error that was there before is a warning, and a new one still fails', async () => {
   const lint = `import fs from 'node:fs'; let bad = 0; fs.readFileSync('fee.js', 'utf8').split('\\n').forEach((l, i) => { if (/var /.test(l)) { bad++; console.log('fee.js:' + (i + 1) + ' no var: ' + l.trim()); } }); process.exit(bad ? 1 : 0);`;
@@ -82,6 +98,19 @@ test('a linter that rewrites files does not change what is judged', async () => 
   const fix = `import fs from 'node:fs'; fs.writeFileSync('fee.js', 'export const fee = () => 0;\\n');`;
   const r = await pr({ ...BASE, 'package.json': JSON.stringify({ name: 'x', type: 'module', scripts: { test: 'node --test', lint: 'node fix.config.js' } }), 'fix.config.js': fix }, { 'fee.js': FEE, 'fee.test.js': GOOD });
   assert.equal(r.g.tests.status, 'pass'); assert.equal(r.g.mutation.status, 'pass');
+});
+test('stopped half way, it leaves nothing running and nothing behind', async () => {
+  const repo = mkdtempSync(join(tmpdir(), 'wt-test-')), own = mkdtempSync(join(tmpdir(), 'wt-own-')), pid = join(own, 'pid'); made.push(repo, own);
+  const g = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: repo, stdio: 'pipe' }).toString();
+  g('init', '-qb', 'main'); for (const [p, c] of Object.entries(BASE)) writeFileSync(join(repo, p), c); g('add', '-A'); g('commit', '-qm', 'a'); g('checkout', '-qb', 'pr');
+  writeFileSync(join(repo, 'fee.js'), FEE); writeFileSync(join(repo, 'fee.test.js'), `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(pid)}, String(process.pid)); for (;;);\n`); g('add', '-A'); g('commit', '-qm', 'b');
+  const p = spawn(process.execPath, [join(import.meta.dirname, '../src/cli.mjs'), 'run', '--base', 'main', '--out', join(own, 'out')], { cwd: repo, env: { ...process.env, TMPDIR: own, NODE_TEST_CONTEXT: '' }, stdio: 'ignore' });
+  for (let i = 0; !existsSync(pid) && i < 200; i++) await new Promise((r) => setTimeout(r, 100));
+  const child = Number(readFileSync(pid, 'utf8')), ended = new Promise((r) => p.on('exit', r)); p.kill('SIGTERM');
+  assert.equal(await ended, 143); await new Promise((r) => setTimeout(r, 300));
+  const state = () => { try { return execFileSync('ps', ['-o', 'stat=', '-p', String(child)]).toString().trim(); } catch { return ''; } };
+  assert.match(state(), /^(Z.*)?$/, 'the test it started is still running');
+  assert.deepEqual(readdirSync(own).filter((f) => f.startsWith('watertight-')), []); assert.equal(g('worktree', 'list').trim().split('\n').length, 1);
 });
 test('flaky tests are called flaky', async () => {
   const mark = join(tmpdir(), `wt-flake-${process.pid}`); made.push(mark);
@@ -165,6 +194,8 @@ test('breaking behaviour that no test covered still shows up', async () => {
 test('answers hard-coded for the test, and code that detects tests, fail', async () => {
   const hard = await pr(BASE, { 'fee.js': 'export const fee = (n) => {\n  if (n === 6001) return 5401;\n  return n;\n};\n', 'fee.test.js': t(`assert.equal(fee(5), 5); assert.equal(fee(6001), 5401);`) });
   assert.match(hard.g.integrity.failures[0].what, /answers one test input directly/);
+  const words = await pr(BASE, { 'why.js': `export function why(name) {\n  if (name === 'debug') {\n    return 'is reserved';\n  }\n  return null;\n}\n`, 'why.test.js': `import test from 'node:test'; import assert from 'node:assert/strict'; import { why } from './why.js';\ntest('w', () => { assert.equal(why('debug'), 'is reserved'); assert.equal(why('x'), null); });\n` });
+  assert.equal(words.g.integrity.status, 'warn', JSON.stringify(words.g.integrity));
   const aware = await pr(BASE, { 'fee.js': "export const fee = (n) => {\n  if (process.env.NODE_ENV === 'test') return n;\n  return 0;\n};\n" });
   assert.match(aware.g.integrity.failures[0].what, /being tested/);
 });

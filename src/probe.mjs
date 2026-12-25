@@ -1,16 +1,15 @@
 // Behaviour checks against the running app: HTTP requests for backends, real Chrome for UIs.
 // Chrome is driven over its DevTools protocol, so there is nothing to install.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { childEnv, killTree } from './exec.mjs';
+import { born, childEnv, folder, killTree } from './exec.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function withApp(cfg, cwd, fn) {
   let log = '', exited = null;
-  const p = spawn('bash', ['-c', cfg.start], { cwd: join(cwd, cfg.dir ?? '.'), env: childEnv(cfg.env), detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const p = born(spawn('bash', ['-c', cfg.start], { cwd: join(cwd, cfg.dir ?? '.'), env: childEnv(cfg.env), detached: true, stdio: ['ignore', 'pipe', 'pipe'] }));
   p.stdout.on('data', (d) => { log = (log + d).slice(-20_000); }); p.stderr.on('data', (d) => { log = (log + d).slice(-20_000); });
   p.on('exit', (c) => { exited = c ?? 1; });
   try {
@@ -56,10 +55,10 @@ export function findChrome() {
 }
 
 export async function openChrome() {
-  const dir = mkdtempSync(join(tmpdir(), 'wt-chrome-'));
+  const dir = folder('wt-chrome-');
   const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--disable-dev-shm-usage', '--window-size=1280,800', '--no-proxy-server'];
   if (process.getuid?.() === 0 || process.env.CI) args.push('--no-sandbox'); // runners block Chrome's sandbox; pages opened are the repo's own app
-  const p = spawn(findChrome(), [...args, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+  const p = born(spawn(findChrome(), [...args, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'], detached: true }));
   const url = await new Promise((ok, no) => {
     let s = ''; const t = setTimeout(() => no(new Error('Chrome did not start: ' + s.slice(-400))), 30_000);
     p.stderr.on('data', (d) => { s += d; const m = /DevTools listening on (ws:\S+)/.exec(s); if (m) { clearTimeout(t); ok(m[1]); } });

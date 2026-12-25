@@ -1,11 +1,10 @@
 // What does the code do, whatever its tests say? Calls the old and the new version of each changed
 // function with the same inputs and compares the answers. No test written in the PR is involved.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mask } from './mutate.mjs';
-import { quote, sh } from './exec.mjs';
+import { folder, quote, sh } from './exec.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const langOf = (p) => (/\.py$/.test(p) ? 'py' : /\.go$/.test(p) ? 'go' : /\.[cm]?[jt]sx?$/.test(p) ? 'js' : null);
@@ -45,12 +44,25 @@ export function functionsIn(src, lang) {
   }
   return out;
 }
+function oneOf(type) {
+  const t = type.trim(), wrapped = /^(?:typing\.|t\.)?(Optional|Union)\[(.+)\]$/s.exec(t);
+  if (wrapped) return [...splitTop(wrapped[2]).flatMap(oneOf), ...(wrapped[1] === 'Optional' ? ['None'] : [])];
+  const out = []; let d = 0, q = '', from = 0;
+  for (let i = 0; i < t.length; i++) { if (q) { if (t[i] === q) q = ''; } else if (`'"`.includes(t[i])) q = t[i]; else if ('([{<'.includes(t[i])) d++; else if (')]}>'.includes(t[i]) && t[i - 1] !== '=') d--; else if (t[i] === '|' && d === 0) { out.push(t.slice(from, i)); from = i + 1; } }
+  return [...out, t.slice(from)].map((x) => x.trim()).filter(Boolean);
+}
 const guess = (v) => (/^-?\d/.test(v) ? 'number' : /^(true|false)$/.test(v) ? 'boolean' : /^['"`]/.test(v) ? 'string' : 'unsupported');
 
 // Inputs worth trying: small values, plus every constant the code mentions and its neighbours.
 export function candidates(type, lits, lang) {
-  const t = type.replace(/\s+/g, ''), ns = [...new Set([0, 1, 100, ...lits.nums.flatMap((n) => [n - 1, n, n + 1, n * 2])])], neg = [...new Set([...ns, -1])];
-  const cap = (a) => (a.length <= 16 ? a : [...a.slice(0, 3), ...a.slice(3).filter((_, i, r) => i % Math.ceil(r.length / 13) === 0)]);
+  // One of several types: some values of each, leaving out any that cannot be made up.
+  const either = lang === 'go' ? [] : oneOf(type);
+  if (either.length > 1 && !either.every((x) => /^['"]/.test(x))) {
+    const each = either.map((x) => (/^(null|undefined|None)$/.test(x) ? [null] : candidates(x, lits, lang))).filter(Boolean);
+    return each.some((l) => l.some((v) => v !== null)) ? each.flatMap((l) => l.slice(0, Math.max(4, Math.floor(16 / each.length)))) : null;
+  }
+  const t = type.replace(/\s+/g, ''), ns = [...new Set([0, 1, 100, ...lits.nums.flatMap((n) => [n - 1, n, n + 1, n * 2])])], neg = [...new Set([...ns.slice(0, 3), -1, 1.5, ...ns.slice(3)])];
+  const cap = (a) => (a.length <= 16 ? a : [...a.slice(0, 5), ...a.slice(5).filter((_, i, r) => i % Math.ceil(r.length / 11) === 0)]);
   if (/^(number|int|int64|int32|float|float64|float32|any)$/.test(t)) return cap(/float|number/.test(t) ? neg : neg.filter(Number.isInteger));
   if (/^(uint|uint64|uint32)$/.test(t)) return cap(ns.filter((n) => n >= 0 && Number.isInteger(n)));
   if (/^(boolean|bool)$/.test(t)) return [true, false];
@@ -69,8 +81,13 @@ export function literals(...bodies) {
   return { nums: [...new Set(nums)].slice(0, 8), strs: [...new Set(strs)] };
 }
 export function grid(lists, max = 240) {
-  const total = lists.reduce((n, l) => n * l.length, 1), step = Math.max(1, total / max), out = [];
-  for (let k = 0; k < total; k += step) { let i = Math.floor(k); out.push(lists.map((l) => { const v = l[i % l.length]; i = Math.floor(i / l.length); return v; })); }
+  const total = lists.reduce((n, l) => n * l.length, 1), out = [], seen = new Set();
+  const add = (is) => { const k = is.join(); if (!seen.has(k) && out.length < max) { seen.add(k); out.push(lists.map((l, i) => l[is[i]])); } };
+  const at = (k) => { let i = k; return lists.map((l) => { const v = i % l.length; i = Math.floor(i / l.length); return v; }); };
+  if (total <= max) { for (let k = 0; k < total; k++) add(at(k)); return out; }
+  // Too many to ask them all. Every value is asked about at least twice, beside different company, and the rest are spread out.
+  for (const round of [0, 1]) for (let j = 0; j < lists.length; j++) for (let v = 0; v < lists[j].length; v++) add(lists.map((l, i) => (i === j ? v : (v * (i + 1) + round + (round ? j : 0)) % l.length)));
+  for (let k = 0, n = 0; out.length < max && n < max * 20; n++) { k = (k + 0.6180339887498949) % 1; add(at(Math.floor(k * total))); }
   return out;
 }
 
@@ -103,7 +120,7 @@ function jsImpure(texts, name) {
 
 // Runs calls = [{name, args}] against one version of a file. Returns { ok, out: ["json"...] } or { ok:false, why }.
 export async function callAll({ root, dir, path, calls, env, goFiles }) {
-  const lang = langOf(path), tmp = mkdtempSync(join(tmpdir(), 'wt-call-')), names = [...new Set(calls.map((c) => c.name))];
+  const lang = langOf(path), tmp = folder('wt-call-'), names = [...new Set(calls.map((c) => c.name))];
   try {
     if (lang === 'go') {
       const pkgDir = dirname(join(root, path)), src = readFileSync(join(root, path), 'utf8'), pkg = /^package (\w+)/m.exec(src)?.[1], fns = goFiles.flatMap((s) => functionsIn(s, 'go'));
