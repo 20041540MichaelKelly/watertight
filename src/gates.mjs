@@ -9,6 +9,7 @@ import { callAll, candidates, functionsIn, grid, langOf, literals, pyList, showC
 import { parseSpec, matches } from './spec.mjs';
 import { folder, quote, sh } from './exec.mjs';
 
+const ABOUT_TIME = /time|date|zone|\butc|\blocal|clock|hour|\bday/i;
 const MISSING = /Cannot find module|ERR_MODULE_NOT_FOUND|Failed to resolve import|does not provide an export|is not exported|undefined: \w|has no field or method|ImportError|ModuleNotFoundError|AttributeError: module|is not a function|is not defined/;
 const tail = (s, n = 25) => s.replace(/\u001b\[[0-9;]*m/g, '').trimEnd().split('\n').slice(-n).join('\n').slice(-3000);
 // Each worktree gets its own Python environment, or an editable install of one would shadow the other.
@@ -228,9 +229,13 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
         if (!holds(await oldSuite(p, bp), p.before)) { res.push('tests that failed on the old code pass now'); continue; }
         for (const f of live) { put(B, f.path, show(repo, head, f.path)); if (f.oldPath !== f.path) rmSync(join(B, f.oldPath), { force: true }); }
         // On the old code a new test may never end: the change may be what ends it.
-        const r = await run(B, p.dir, bp.commands.test, Math.max(60_000, (p.testMs ?? 0) * 4));
+        const long = Math.max(60_000, (p.testMs ?? 0) * 4), r = await run(B, p.dir, bp.commands.test, long);
+        // Machines that run checks are on UTC, where a mistake with time zones cannot be seen.
+        const away = 'export TZ=America/New_York; ', zoned = holds(r, p.before) && ABOUT_TIME.test([...src, ...removedSrc].flatMap((f) => [...f.removed, ...f.added.map((l) => l.text)]).join('\n'))
+          && !holds(await run(B, p.dir, away + bp.commands.test, long), p.before) && holds(await run(H, p.dir, away + p.commands.test, long), p.before);
         git(B, 'checkout', '-q', '--force', base); git(B, 'clean', '-fdq', '-e', 'node_modules', '-e', '.venv');
-        if (holds(r, p.before)) (w === 'logic' ? fails : warns).push({ path: live[0].path, line: live[0].added[0]?.line ?? 1, what: `The new tests pass on the old code too, so they do not test this change: ${live.map((f) => '`' + f.path + '`').join(', ')}.`, fix: 'Assert the behaviour that is new. If nothing should change, label the PR `refactor`.' });
+        if (zoned) res.push('away from UTC, they fail on the old code and pass on the new');
+        else if (holds(r, p.before)) (w === 'logic' ? fails : warns).push({ path: live[0].path, line: live[0].added[0]?.line ?? 1, what: `The new tests pass on the old code too, so they do not test this change: ${live.map((f) => '`' + f.path + '`').join(', ')}.`, fix: 'Assert the behaviour that is new. If nothing should change, label the PR `refactor`.' });
         else res.push(MISSING.test(r.out) ? 'they fail on the old code, but only because the new code is missing there (weak evidence)' : 'they fail on the old code and pass on the new');
       }
       gate(id, title, fails.length ? 'fail' : blocked ? 'unknown' : warns.length ? 'warn' : res.length ? 'pass' : 'none', fails.length ? 'the evidence does not depend on the change' : blocked ? 'base branch is not healthy enough to compare' : [...new Set(res)].join('; ') || (warns.length ? 'needs a look' : 'nothing to compare'), { failures: fails, warnings: warns });

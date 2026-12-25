@@ -50,6 +50,15 @@ test('what a changed line already said is not held against the change', async ()
   const blind = await pr({ ...old, 'fee.test.js': t(`fee(5);`) }, { 'fee.js': fee('m'.replace('m', 'n ')), 'fee.test.js': t(`fee(6);`) });
   assert.equal(blind.g.mutation.status, 'fail', JSON.stringify(blind.g.mutation));
 });
+test('a time zone mistake that cannot be seen on UTC is looked for away from it', async () => {
+  const zone = process.env.TZ; process.env.TZ = 'UTC'; after(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; });
+  const day = (g) => `export const day = (d) => {\n  const date = new Date(d);\n  return date.get${g}();\n};\n`, tests = (more = '') => t(`assert.equal(day('2026-05-03T12:00:00Z'), 3);${more}`, 'day').replace('fee.js', 'day.js');
+  const base = { ...BASE, 'day.js': day('Date'), 'day.test.js': tests() };
+  const r = await pr(base, { 'day.js': day('UTCDate'), 'day.test.js': tests(` assert.equal(day('2026-05-03T01:00:00Z'), 3);`) });
+  assert.equal(r.g.failtopass.status, 'pass', JSON.stringify(r.g.failtopass)); assert.match(r.g.failtopass.summary, /away from UTC/);
+  const idle = await pr(base, { 'day.js': day('UTCDate'), 'day.test.js': tests(` assert.equal(day('2026-05-04T12:00:00Z'), 4);`) });
+  assert.equal(idle.g.failtopass.status, 'fail', JSON.stringify(idle.g.failtopass));
+});
 test('a branch for another system is not held against the tests', async () => {
   const body = 'export const fee = (n) => {\n  if (process.platform === "os/2") {\n    return n * 3;\n  }\n  if (n > 100) {\n    return n - 10;\n  }\n  return n;\n};\n';
   const r = await pr(BASE, { 'fee.js': body, 'fee.test.js': GOOD });
