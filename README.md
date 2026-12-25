@@ -32,7 +32,7 @@ cd your-project
 node ../watertight/src/cli.mjs run --base main --head your-branch
 ```
 
-It works in scratch copies, so your folder is not touched. It runs the branch's code, so use it on code you trust.
+It works in scratch copies. All it leaves in your folder is the report, in `.watertight-out`. It runs the branch's code, so use it on code you trust.
 
 | Exit code | Meaning |
 | --- | --- |
