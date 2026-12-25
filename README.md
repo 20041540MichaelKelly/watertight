@@ -11,7 +11,7 @@ It runs your project as it was and as it would be, and answers these:
 | Tests pass, every time | Runs them three times, so a flaky one shows |
 | The original tests still pass | Runs the tests as they were on the new code |
 | New tests fail without the change | Runs the new tests on the old code |
-| Tests notice when changed lines break | Breaks each changed line on purpose and runs the tests again |
+| Tests notice when changed lines break | Breaks each changed line on purpose and runs the tests again. Only the part of a line that is new counts against the change |
 | Old and new code compared | Calls the changed functions on both versions and shows what answers differently |
 | The running app behaves | Starts it and asks it, or opens it in Chrome, if you say how |
 | Matches the issue's examples | Calls your code with the examples written in the linked issue |

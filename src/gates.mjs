@@ -251,11 +251,13 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       if (!src.length) return gate(id, title, 'none', 'no source changed');
       if (!green) return gate(id, title, 'unknown', 'blocked: tests must pass first');
       const lines = [], ignored = [];
-      for (const f of src) { const g = generate(f.path, readFileSync(join(H, f.path), 'utf8'), f.added.map((l) => l.line)); lines.push(...g.byLine); ignored.push(...g.ignored); }
-      const chosen = pick(lines, C.maxMutants), total = lines.reduce((n, l) => n + l.length, 0);
+      for (const f of src) { const g = generate(f.path, readFileSync(join(H, f.path), 'utf8'), f.added.map((l) => l.line), f.was); lines.push(...g.byLine); ignored.push(...g.ignored); }
+      const part = (old) => lines.map((l) => l.filter((x) => !!x.old === old)).filter((l) => l.length), chosen = pick(part(false), C.maxMutants);
+      chosen.push(...pick(part(true), C.maxMutants - chosen.length));
+      const total = lines.reduce((n, l) => n + l.length, 0);
       const warnings = ignored.map((x) => ({ ...x, what: `Excluded from this check by the author: ${x.reason}` }));
       if (!chosen.length) return gate(id, title, warnings.length ? 'warn' : 'none', 'the changed lines have no logic to break', { warnings });
-      const end = Date.now() + C.mutationMinutes * 60_000, killed = [], alive = [], invalid = [], elsewhere = [];
+      const end = Date.now() + C.mutationMinutes * 60_000, killed = [], alive = [], invalid = [], elsewhere = [], before = [];
       for (const x of chosen) {
         if (Date.now() > end) break;
         const p = projects.find((q) => q.dir === projectDirFor(H, x.path)), file = join(H, x.path), orig = readFileSync(file, 'utf8');
@@ -269,13 +271,16 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
           const cmd = p.mutationTest ? p.mutationTest.replaceAll('{file}', quote(rel)) : p.commands.test;
           // The tests that came with the change are the likeliest to notice, so a slow suite is only run in full if they do not.
           if (p.quick && !holds(await run(H, p.dir, p.quick.cmd, p.quick.ms * 3 + 5000), p.before)) { killed.push(x); continue; }
-          (holds(await run(H, p.dir, cmd, Math.max(10_000, p.testMs * 3 + 5000)), p.before) ? (x.elsewhere ? elsewhere : alive) : killed).push(x);
+          (holds(await run(H, p.dir, cmd, Math.max(10_000, p.testMs * 3 + 5000)), p.before) ? (x.elsewhere ? elsewhere : x.old ? before : alive) : killed).push(x);
         } finally { writeFileSync(file, orig); }
       }
-      const tried = killed.length + alive.length, score = tried ? killed.length / tried : 0, cut = chosen.length - tried - invalid.length - elsewhere.length;
+      // If nothing at all was noticed, the tests do not reach these lines, whichever part of them is new.
+      if (!killed.length && !alive.length) alive.push(...before.splice(0));
+      const tried = killed.length + alive.length, score = tried ? killed.length / tried : 0, cut = chosen.length - tried - invalid.length - elsewhere.length - before.length;
       if (total > chosen.length) notChecked.push(`${total - chosen.length} further possible breakages (the cap is ${C.maxMutants}).`);
       for (const line of new Set(elsewhere.map((x) => `${x.path}:${x.line}`))) notChecked.push(`${line} depends on which version or system it runs on, and the tests ran on one.`);
       if (cut) notChecked.push(`${cut} planned breakages: the ${C.mutationMinutes}-minute budget ran out.`);
+      for (const x of before) warnings.push({ path: x.path, line: x.line, what: `Tests still pass when this line is broken (${x.label}). That part of the line is not new, so it does not count against this change.`, before: x.before, after: x.after || '(line removed)', fix: 'Add an assertion that fails for the broken version, if this matters here.' });
       const perLine = Object.values(Object.groupBy(alive, (x) => `${x.path}:${x.line}`));
       const failures = perLine.map(([x, ...more]) => ({ path: x.path, line: x.line, what: `Tests still pass when this line is broken (${x.label}).${more.length ? ` Also uncaught here: ${more.map((m) => m.label).join('; ')}.` : ''}`, before: x.before, after: x.after || '(line removed)', fix: 'Add an assertion that fails for the broken version.' }));
       const ok = score >= C.mutationScore, enough = tried && cut <= tried;

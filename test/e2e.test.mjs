@@ -41,6 +41,15 @@ test('tests that run the code without checking it fail', async () => {
   assert.equal(r.verdict, 'fail'); assert.equal(r.g.tests.status, 'pass'); assert.equal(r.g.mutation.status, 'fail');
   assert.equal(r.g.failtopass.status, 'fail'); assert.ok(r.g.mutation.failures[0].before);
 });
+test('what a changed line already said is not held against the change', async () => {
+  const fee = (x) => `export const cut = (n, twice, up) => (twice ? n * 2 : n) + (up ? 1 : 0);\nexport const fee = (n) => {\n  return cut(${x}, true, true);\n};\n`;
+  const old = { ...BASE, 'fee.js': fee('n'), 'fee.test.js': t(`assert.ok(fee(5) > 8);`) };
+  const r = await pr(old, { 'fee.js': fee('n - 1'), 'fee.test.js': t(`assert.ok(fee(5) > 7); assert.ok(fee(5) < 10);`) });
+  assert.equal(r.g.mutation.status, 'warn', JSON.stringify(r.g.mutation)); assert.match(r.g.mutation.warnings[0].what, /not new/); assert.notEqual(r.verdict, 'fail');
+  // Unless nothing about the line is noticed at all.
+  const blind = await pr({ ...old, 'fee.test.js': t(`fee(5);`) }, { 'fee.js': fee('m'.replace('m', 'n ')), 'fee.test.js': t(`fee(6);`) });
+  assert.equal(blind.g.mutation.status, 'fail', JSON.stringify(blind.g.mutation));
+});
 test('a branch for another system is not held against the tests', async () => {
   const body = 'export const fee = (n) => {\n  if (process.platform === "os/2") {\n    return n * 3;\n  }\n  if (n > 100) {\n    return n - 10;\n  }\n  return n;\n};\n';
   const r = await pr(BASE, { 'fee.js': body, 'fee.test.js': GOOD });

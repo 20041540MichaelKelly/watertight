@@ -1,3 +1,5 @@
+import { kept } from './git.mjs';
+
 // Small, language-agnostic mutation engine. It only touches lines the PR changed.
 // Strings, comments and template text are masked first so operators inside them are never mutated.
 
@@ -129,7 +131,8 @@ export function elsewhere(lines) {
 
 const balanced = (s) => { let d = 0; for (const c of s) { if ('([{'.includes(c)) d++; if (')]}'.includes(c) && --d < 0) return false; } return d === 0; };
 
-export function generate(path, src, changedLines) {
+/** was: for a changed line, the line it was before. What the two share is not this change's work. */
+export function generate(path, src, changedLines, was = new Map()) {
   const lang = langOf(path), m = mask(src, lang);
   const lines = src.split('\n'), ml = m.split('\n'), want = new Set(changedLines), byLine = [], ignored = [], other = elsewhere(ml);
   let off = 0;
@@ -138,7 +141,18 @@ export function generate(path, src, changedLines) {
       const ig = /watertight-ignore-next-line\b:?\s*(.*?)(?:\*\/.*)?$/.exec(lines[i - 1] ?? '');
       if (ig && ig[1].trim()) ignored.push({ path, line: i + 1, reason: ig[1].trim() });
       else {
-        const ms = mutantsForLine(lines[i], ml[i], off, i + 1, lang).map((x) => ({ ...x, path, ...(other.has(i + 1) ? { elsewhere: true } : {}) }));
+        const same = was.has(i + 1) ? kept(was.get(i + 1), lines[i]) : [];
+        // Every word and sign it touches was there before, and nothing was taken out from between them.
+        const isOld = (x) => {
+          const from = x.start - off, to = x.end - off, at = same.findIndex(([a, b]) => a < to && b > from);
+          if (at < 0) return false;
+          let k = at;
+          for (; k + 1 < same.length && same[k + 1][0] < to; k++) if (same[k + 1][2] !== same[k][2] + 1) return false;
+          if (lines[i].slice(from, to).split('').some((c, n) => c.trim() && !same.some(([a, b]) => from + n >= a && from + n < b))) return false;
+          // A sign on its own is judged alone. A whole condition is not the same one if something next to it went.
+          return x.label.includes('→') || (same[at - 1]?.[2] ?? -1) === same[at][2] - 1 && (same[k + 1]?.[2] ?? same.words) === same[k][2] + 1;
+        };
+        const ms = mutantsForLine(lines[i], ml[i], off, i + 1, lang).map((x) => ({ ...x, path, ...(isOld(x) ? { old: true } : {}), ...(other.has(i + 1) ? { elsewhere: true } : {}) }));
         if (ms.length) byLine.push(ms);
       }
     }
