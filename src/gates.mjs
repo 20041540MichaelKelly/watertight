@@ -106,7 +106,7 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       const ins = await install(H, p); p.ready = !ins || ins.ok;
       if (ins && !ins.ok) {
         const bp = await before(p), label = at(p, ins.label ?? p.install.cmd);
-        if (bp && !bp.ready && !fresh(ins.out, bp.ins.out, [H, B]).length) { uninstallable = true; rows.push({ label, ok: false, ms: ins.ms }); cmdWarns.push({ what: `\`${label}\` fails, with or without this change`, output: tail(ins.out), fix: 'Nothing about this change can be shown until the project installs here.' }); } else record(label, ins);
+        if (bp && !bp.ready) { uninstallable = true; rows.push({ label, ok: false, ms: ins.ms }); cmdWarns.push({ what: `\`${label}\` fails, with or without this change`, output: tail(ins.out), fix: 'Nothing about this change can be shown until the project installs here.' }); } else record(label, ins);
         continue;
       }
       if (ins) record(at(p, ins.label ?? p.install.cmd), ins);
@@ -173,8 +173,8 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       const id = 'failtopass', title = 'New tests fail without the change';
       if (intent === 'refactor') return gate(id, title, 'none', 'judged as a refactor');
       if (!C.failToPass) return gate(id, title, 'none', 'turned off in config');
-      if (!logic()) return gate(id, title, 'none', 'only comments, types or text changed, so there is nothing new to test');
       if (!src.length && !removedSrc.length) return gate(id, title, 'none', 'no source changed');
+      if (!logic()) return gate(id, title, 'none', 'only comments, types or text changed, so there is nothing new to test');
       if (!green) return gate(id, title, 'unknown', 'blocked: tests must pass first');
       const res = [], fails = [], warns = []; let blocked = 0;
       for (const p of projects) {
