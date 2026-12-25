@@ -255,7 +255,7 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       const chosen = pick(lines, C.maxMutants), total = lines.reduce((n, l) => n + l.length, 0);
       const warnings = ignored.map((x) => ({ ...x, what: `Excluded from this check by the author: ${x.reason}` }));
       if (!chosen.length) return gate(id, title, warnings.length ? 'warn' : 'none', 'the changed lines have no logic to break', { warnings });
-      const end = Date.now() + C.mutationMinutes * 60_000, killed = [], alive = [], invalid = [];
+      const end = Date.now() + C.mutationMinutes * 60_000, killed = [], alive = [], invalid = [], elsewhere = [];
       for (const x of chosen) {
         if (Date.now() > end) break;
         const p = projects.find((q) => q.dir === projectDirFor(H, x.path)), file = join(H, x.path), orig = readFileSync(file, 'utf8');
@@ -269,16 +269,18 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
           const cmd = p.mutationTest ? p.mutationTest.replaceAll('{file}', quote(rel)) : p.commands.test;
           // The tests that came with the change are the likeliest to notice, so a slow suite is only run in full if they do not.
           if (p.quick && !holds(await run(H, p.dir, p.quick.cmd, p.quick.ms * 3 + 5000), p.before)) { killed.push(x); continue; }
-          (holds(await run(H, p.dir, cmd, Math.max(10_000, p.testMs * 3 + 5000)), p.before) ? alive : killed).push(x);
+          (holds(await run(H, p.dir, cmd, Math.max(10_000, p.testMs * 3 + 5000)), p.before) ? (x.elsewhere ? elsewhere : alive) : killed).push(x);
         } finally { writeFileSync(file, orig); }
       }
-      const tried = killed.length + alive.length, score = tried ? killed.length / tried : 0, cut = chosen.length - tried - invalid.length;
+      const tried = killed.length + alive.length, score = tried ? killed.length / tried : 0, cut = chosen.length - tried - invalid.length - elsewhere.length;
       if (total > chosen.length) notChecked.push(`${total - chosen.length} further possible breakages (the cap is ${C.maxMutants}).`);
+      for (const line of new Set(elsewhere.map((x) => `${x.path}:${x.line}`))) notChecked.push(`${line} depends on which version or system it runs on, and the tests ran on one.`);
       if (cut) notChecked.push(`${cut} planned breakages: the ${C.mutationMinutes}-minute budget ran out.`);
       const perLine = Object.values(Object.groupBy(alive, (x) => `${x.path}:${x.line}`));
       const failures = perLine.map(([x, ...more]) => ({ path: x.path, line: x.line, what: `Tests still pass when this line is broken (${x.label}).${more.length ? ` Also uncaught here: ${more.map((m) => m.label).join('; ')}.` : ''}`, before: x.before, after: x.after || '(line removed)', fix: 'Add an assertion that fails for the broken version.' }));
       const ok = score >= C.mutationScore, enough = tried && cut <= tried;
       const sum = `${killed.length} of ${tried} deliberate breakages caught (${Math.round(score * 100)}%, needs ${Math.round(C.mutationScore * 100)}%)`;
+      if (!tried && elsewhere.length && !cut) return gate(id, title, 'none', 'what changed only matters on another version or system', { warnings });
       gate(id, title, !tried ? 'unknown' : !ok ? 'fail' : !enough ? 'unknown' : alive.length || warnings.length ? 'warn' : 'pass', tried ? sum : 'no breakage produced valid code', { ...(ok ? { warnings: [...failures, ...warnings] } : { failures, warnings }), stats: { killed: killed.length, survived: alive.length, invalid: invalid.length, possible: total } });
     }
     async function valid(p, path) {

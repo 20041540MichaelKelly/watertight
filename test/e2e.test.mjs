@@ -41,6 +41,12 @@ test('tests that run the code without checking it fail', async () => {
   assert.equal(r.verdict, 'fail'); assert.equal(r.g.tests.status, 'pass'); assert.equal(r.g.mutation.status, 'fail');
   assert.equal(r.g.failtopass.status, 'fail'); assert.ok(r.g.mutation.failures[0].before);
 });
+test('a branch for another system is not held against the tests', async () => {
+  const body = 'export const fee = (n) => {\n  if (process.platform === "os/2") {\n    return n * 3;\n  }\n  if (n > 100) {\n    return n - 10;\n  }\n  return n;\n};\n';
+  const r = await pr(BASE, { 'fee.js': body, 'fee.test.js': GOOD });
+  assert.equal(r.g.mutation.status, 'pass', JSON.stringify(r.g.mutation)); assert.equal(r.g.mutation.stats.survived, 0);
+  assert.ok(r.notChecked.some((x) => /fee\.js:3 depends on which version or system/.test(x)), JSON.stringify(r.notChecked));
+});
 test('a failing test is reported and later checks are blocked, not passed', async () => {
   const r = await pr(BASE, { 'fee.js': 'export const fee = (n) => n + 1;\n' });
   assert.equal(r.verdict, 'fail'); assert.match(r.g.tests.failures[0].output, /6 !== 5/); assert.equal(r.g.mutation.status, 'unknown');

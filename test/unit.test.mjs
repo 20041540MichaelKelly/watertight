@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { candidates, grid } from '../src/behaviour.mjs';
-import { apply, bare, generate, mask, newNames, pick } from '../src/mutate.mjs';
+import { apply, bare, elsewhere, generate, mask, newNames, pick } from '../src/mutate.mjs';
 import { integrity } from '../src/integrity.mjs';
 import { detectProject, poetryTests, isSource, isTest, isUi, loadConfig } from '../src/detect.mjs';
 import { failing, fresh, holds, quickTests } from '../src/gates.mjs';
@@ -12,6 +12,14 @@ import { parseHunks } from '../src/git.mjs';
 import { annotations, markdown } from '../src/report.mjs';
 
 const muts = (path, src, lines = src.split('\n').map((_, i) => i + 1)) => generate(path, src, lines).byLine.flat().map((x) => apply(src, x));
+
+test('lines that depend on which version or system runs them are known', () => {
+  const at = (s) => [...elsewhere(s.split('\n'))];
+  assert.deepEqual(at('import sys\nif sys.version_info < (3, 15):\n    x = 1\n\n    y = 2\nelse:\n    x = 3\nz = 4'), [2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(at("const win = process.platform === 'win32';\nif (process.platform === 'win32') {\n  a();\n} else {\n  b();\n}\nc();"), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(at('if platform == 1:\n    x = 1'), []);
+  assert.deepEqual(generate('a.py', 'if PY_3_15_PLUS:\n    a = b + c\nd = e + f', [1, 2, 3]).byLine.map((l) => !!l[0].elsewhere), [true, true, false]);
+});
 
 test('operators inside strings, comments, templates and regexes are left alone', () => {
   assert.deepEqual(muts('a.js', `const s = "a && b"; // x > 1 && y\n/* true */\nconst r = /a&&b/;`), []);

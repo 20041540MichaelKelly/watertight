@@ -71,7 +71,7 @@ const WORDS = {
   py: [[/\bTrue\b/g, 'False'], [/\bFalse\b/g, 'True'], [/(?<=\s)and(?=\s)/g, 'or'], [/(?<=\s)or(?=\s)/g, 'and'], [/\bis not\b/g, 'is'], [/\bnot in\b/g, 'in']],
 };
 // Lines where a surviving mutant tells a reviewer nothing useful.
-const ARID = [/\b(createRoot|hydrateRoot)\(/, /^\s*(import\b|from\s+\S+\s+import\b|export\s+(\*|\{[^}]*\})\s+from\b|package\s|using\s)/, /\b(console|logger|log|slog|logging)\.\w+\(/, /\bfmt\.Print/, /^\s*print\(/, /^\s*(export\s+)?(declare\s+)?(type|interface)\s/, /^\s*@\w+/];
+const ARID = [/\b(createRoot|hydrateRoot)\(/, /^\s*((?:lazy\s+)?import\b|(?:lazy\s+)?from\s+\S+\s+import\b|export\s+(\*|\{[^}]*\})\s+from\b|package\s|using\s)/, /\b(console|logger|log|slog|logging)\.\w+\(/, /\bfmt\.Print/, /^\s*print\(/, /^\s*(export\s+)?(declare\s+)?(type|interface)\s/, /^\s*@\w+/];
 
 function matching(s, open) {
   const pair = { '(': ')', '{': '}' }[s[open]];
@@ -109,18 +109,36 @@ function mutantsForLine(text, m, off, line, lang) {
   for (const h of m.matchAll(/(?<![\w.$#-])\d+(?![\w.])/g)) add(h.index, h.index + h[0].length, String(+h[0] + 1), `${h[0]} → ${+h[0] + 1}`);
   return out;
 }
+// Asking which version or system this is. Only one of the answers can be had here, so the tests can say nothing about the others.
+const WHICH = /\bsys\.(version_info|platform|implementation)\b|\bos\.name\b|\bplatform\.\w+\(|\bPY_?\d[\d_]*(_PLUS)?\b|\bTYPE_CHECKING\b|\bprocess\.(platform|arch|versions?)\b|\bruntime\.(GOOS|GOARCH|Version)\b/;
+/** The lines that ask, and those that hang on the answer. */
+export function elsewhere(lines) {
+  const out = new Set(), indent = (l) => /^\s*/.exec(l)[0].length;
+  for (let i = 0; i < lines.length; i++) {
+    if (!WHICH.test(lines[i])) continue;
+    out.add(i + 1);
+    if (!/^\s*(?:\}\s*)?(?:else\s+)?(?:if|elif|switch|case)\b/.test(lines[i])) continue;
+    const at = indent(lines[i]);
+    for (let j = i + 1; j < lines.length; j++) {
+      if (lines[j].trim() && indent(lines[j]) <= at && !(indent(lines[j]) === at && /^\s*(?:\}|else\b|elif\b)/.test(lines[j]))) break;
+      out.add(j + 1);
+    }
+  }
+  return out;
+}
+
 const balanced = (s) => { let d = 0; for (const c of s) { if ('([{'.includes(c)) d++; if (')]}'.includes(c) && --d < 0) return false; } return d === 0; };
 
 export function generate(path, src, changedLines) {
   const lang = langOf(path), m = mask(src, lang);
-  const lines = src.split('\n'), ml = m.split('\n'), want = new Set(changedLines), byLine = [], ignored = [];
+  const lines = src.split('\n'), ml = m.split('\n'), want = new Set(changedLines), byLine = [], ignored = [], other = elsewhere(ml);
   let off = 0;
   for (let i = 0; i < lines.length; i++) {
     if (want.has(i + 1)) {
       const ig = /watertight-ignore-next-line\b:?\s*(.*?)(?:\*\/.*)?$/.exec(lines[i - 1] ?? '');
       if (ig && ig[1].trim()) ignored.push({ path, line: i + 1, reason: ig[1].trim() });
       else {
-        const ms = mutantsForLine(lines[i], ml[i], off, i + 1, lang).map((x) => ({ ...x, path }));
+        const ms = mutantsForLine(lines[i], ml[i], off, i + 1, lang).map((x) => ({ ...x, path, ...(other.has(i + 1) ? { elsewhere: true } : {}) }));
         if (ms.length) byLine.push(ms);
       }
     }
