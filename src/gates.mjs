@@ -14,6 +14,17 @@ const MISSING = /Cannot find module|ERR_MODULE_NOT_FOUND|Failed to resolve impor
 const tail = (s, n = 25) => s.replace(/\u001b\[[0-9;]*m/g, '').trimEnd().split('\n').slice(-n).join('\n').slice(-3000);
 // Each worktree gets its own Python environment, or an editable install of one would shadow the other.
 const venv = (root, dir) => { const bin = join(root, dir, '.venv', 'bin'); return existsSync(bin) ? { PATH: `${bin}:${process.env.PATH}` } : undefined; };
+// What the new version prints that the old one did not. Line numbers and times move by themselves, so numbers are not compared.
+export function fresh(now, was, roots = []) {
+  const NOISE = /^\s*$|^(go: (downloading|finding)|npm (warn|notice|info)|Downloading |Collecting |Installing |Found \d+ (error|problem)|\W*\d+ problems?)/i;
+  const lines = (s) => { s = s.replace(/\u001b\[[0-9;]*m/g, ''); for (const r of roots) s = s.replaceAll(r, ''); return s.split('\n').filter((l) => !NOISE.test(l)); };
+  const key = (l) => l.replace(/\d+(\.\d+)?/g, 'N').trim(), seen = new Map();
+  for (const l of lines(was)) seen.set(key(l), (seen.get(key(l)) ?? 0) + 1);
+  return lines(now).filter((l) => { const n = seen.get(key(l)) ?? 0; if (n) seen.set(key(l), n - 1); return !n; });
+}
+// How test runners name a test that failed: jest, vitest, mocha, node, ava, pytest, unittest and go.
+const FAILED = /^\s*(not ok \d|✕|✖|✗|✘|×|●|FAIL(ED)?\b|ERROR(S?:| )|--- FAIL|\d+\) \S|\[fail\])/;
+const ABSENT = /No module named ['"]?(ruff|mypy|pytest)\b|: command not found|could not determine executable to run/;
 const at = (p, cmd) => (p.dir === '.' ? cmd : `${cmd}   (in ${p.dir})`);
 
 // Seaworthy passes its own list, which replaces the config's so the steps are not run twice.
@@ -56,7 +67,7 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
     const run = (root, dir, cmd, timeoutMs = cmdMs) => sh(cmd, { cwd: join(root, dir), timeoutMs, env: venv(root, dir) });
 
     // 1. Every command, whatever the stack.
-    const rows = [], cmdFails = [], installed = new Set();
+    const rows = [], cmdFails = [], cmdWarns = [], installed = new Set(); let uninstallable = false;
     const record = (label, r) => { rows.push({ label, ok: r.ok, ms: r.ms }); if (!r.ok) cmdFails.push({ what: `\`${label}\` ${r.timedOut ? 'timed out' : `exited with code ${r.code}`}`, output: tail(r.out), fix: 'Run the same command locally and fix the first error it prints.' }); return r.ok; };
     const steps = prepareSteps(config), prepared = new Map();
     // Builds and generated clients git does not keep: run once per checkout, after its install.
@@ -70,20 +81,49 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       if (p.install && !installed.has(root + p.install.dir)) { installed.add(root + p.install.dir); r = await run(root, p.install.dir, p.install.cmd); if (!r.ok) return r; }
       return (await prepare(root)) ?? r;
     };
+    // The old version of a project, ready to run, or nothing if it had none.
+    const olds = new Map();
+    const before = (p) => { if (!olds.has(p.dir)) olds.set(p.dir, (async () => {
+      const bp = existsSync(join(B, p.dir)) ? applyOverrides(detectProject(B, p.dir), config) : null;
+      if (!bp || bp.broken) return null;
+      const ins = await install(B, bp); return { ...bp, ready: !ins || ins.ok, ins };
+    })()); return olds.get(p.dir); };
+    const suites = new Map(), oldSuite = (p, bp) => { if (!suites.has(p.dir)) suites.set(p.dir, run(B, p.dir, bp.commands.test)); return suites.get(p.dir); };
+    // A command that fails is this change's doing only if it did not fail in the same way before.
+    const judged = async (label, r, was) => {
+      if (r.ok || r.timedOut) return record(label, r);
+      if (ABSENT.test(r.out)) { notChecked.push(`\`${label}\`: the tool is not installed.`); return true; }
+      const old = await was();
+      if (!old || old.ok || old.timedOut) return record(label, r);
+      const news = fresh(r.out, old.out, [H, B]);
+      if (news.length) return record(label, { ...r, out: news.join('\n') });
+      rows.push({ label, ok: false, ms: r.ms, note: 'failed before too' });
+      cmdWarns.push({ what: `\`${label}\` already fails without this change`, output: tail(r.out), fix: 'Not caused here, so it does not count against this change. It hides new problems until someone fixes it.' });
+      return true;
+    };
     for (const p of projects) {
       if (p.broken) { cmdFails.push({ what: `${p.dir}: ${p.broken}`, fix: 'Fix the file.' }); continue; }
-      const ins = await install(H, p); p.ready = !ins || record(at(p, ins.label ?? p.install.cmd), ins);
-      if (!p.ready) continue;
+      const ins = await install(H, p); p.ready = !ins || ins.ok;
+      if (ins && !ins.ok) {
+        const bp = await before(p), label = at(p, ins.label ?? p.install.cmd);
+        if (bp && !bp.ready && !fresh(ins.out, bp.ins.out, [H, B]).length) { uninstallable = true; rows.push({ label, ok: false, ms: ins.ms }); cmdWarns.push({ what: `\`${label}\` fails, with or without this change`, output: tail(ins.out), fix: 'Nothing about this change can be shown until the project installs here.' }); } else record(label, ins);
+        continue;
+      }
+      if (ins) record(at(p, ins.label ?? p.install.cmd), ins);
       for (const k of ['lint', 'typecheck', 'build', ...Object.keys(p.commands).filter((k) => !['lint', 'typecheck', 'build', 'test'].includes(k))]) {
-        if (p.commands[k]) record(at(p, p.commands[k]), await run(H, p.dir, p.commands[k])); else if (['lint', 'typecheck'].includes(k) && p.kind !== 'go') notChecked.push(`${k} for \`${p.dir}\`: no command found.`);
+        if (p.commands[k]) await judged(at(p, p.commands[k]), await run(H, p.dir, p.commands[k]), async () => { const bp = await before(p); return bp?.ready && bp.commands[k] ? run(B, p.dir, bp.commands[k]) : null; }); else if (['lint', 'typecheck'].includes(k) && p.kind !== 'go') notChecked.push(`${k} for \`${p.dir}\`: no command found.`);
       }
     }
+    // The team asked for these by name, so they must pass even if they were already failing.
     for (const a of config.always) record(a.name ?? a.run, await run(H, a.dir ?? '.', a.run));
+    // A linter or build may have rewritten the files under test.
+    const kept = files.filter((f) => f.status !== 'D').map((f) => f.path);
+    if (kept.length) git(H, 'checkout', '-q', '--force', head, '--', ...kept);
     if (!rows.length && !cmdFails.length) gate('commands', 'Commands pass', 'none', src.length ? 'no lint, typecheck or build command found' : 'no runnable code changed');
-    else gate('commands', 'Commands pass', cmdFails.length ? 'fail' : 'pass', `${rows.filter((r) => r.ok).length} of ${rows.length} passed`, { failures: cmdFails, rows });
+    else gate('commands', 'Commands pass', cmdFails.length ? 'fail' : uninstallable ? 'unknown' : cmdWarns.length ? 'warn' : 'pass', uninstallable && !cmdFails.length ? 'the project does not install here, with or without this change' : `${rows.filter((r) => r.ok).length} of ${rows.length} passed`, { failures: cmdFails, warnings: cmdWarns, rows });
 
     // 2. The suite passes, and passes every time.
-    const tf = [], trows = []; let green = true;
+    const tf = [], trows = [], known = []; let green = true;
     for (const p of projects) {
       const code = src.some((f) => projectDirFor(H, f.path) === p.dir);
       if (!p.ready) { green = false; continue; }
@@ -91,9 +131,14 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       const rs = []; for (let i = 0; i < C.repeat; i++) { rs.push(await run(H, p.dir, p.commands.test)); if (!rs[0].ok && i >= 1) break; }
       const ok = rs.filter((r) => r.ok).length; p.testMs = Math.max(...rs.map((r) => r.ms)); p.green = ok === rs.length;
       trows.push({ label: at(p, p.commands.test), ok: p.green, ms: p.testMs, note: `${ok}/${rs.length} runs passed` });
-      if (!p.green) { green = false; const r = rs.find((x) => !x.ok); tf.push({ what: ok ? `Flaky: same code, ${ok} of ${rs.length} runs of \`${at(p, p.commands.test)}\` passed.` : `\`${at(p, p.commands.test)}\` ${r.timedOut ? 'timed out' : 'fails'}.`, output: tail(r.out), fix: ok ? 'Look for shared state, real clocks, random data or unawaited work.' : 'Fix the failing test or the code it caught.' }); }
+      if (!p.green) { green = false; const r = rs.find((x) => !x.ok), bp = ok || r.timedOut ? null : await before(p);
+        const was = bp?.ready && bp.commands.test ? await oldSuite(p, bp) : null;
+        const worse = was && !was.ok && !was.timedOut ? fresh(r.out, was.out, [H, B]).filter((l) => FAILED.test(l)) : null;
+        if (worse?.length) { tf.push({ what: `\`${at(p, p.commands.test)}\` was already failing, and this change makes more of it fail`, output: worse.slice(0, 20).join('\n'), fix: 'Fix the ones listed here. The others were failing before.' }); continue; }
+        if (worse) { known.push({ what: `\`${at(p, p.commands.test)}\` already fails without this change`, output: tail(r.out), fix: 'Until it passes on the main branch, it cannot show anything about this change.' }); continue; }
+        tf.push({ what: ok ? `Flaky: same code, ${ok} of ${rs.length} runs of \`${at(p, p.commands.test)}\` passed.` : `\`${at(p, p.commands.test)}\` ${r.timedOut ? 'timed out' : 'fails'}.`, output: tail(r.out), fix: ok ? 'Look for shared state, real clocks, random data or unawaited work.' : 'Fix the failing test or the code it caught.' }); }
     }
-    gate('tests', `Tests pass ${C.repeat} times in a row`, tf.length ? 'fail' : trows.length ? 'pass' : green ? 'none' : 'unknown', tf.length ? `${tf.length} problem${tf.length > 1 ? 's' : ''}` : trows.length ? trows.map((r) => r.note).join(', ') : green ? 'no tests to run' : 'blocked by a failed install', { failures: tf, rows: trows });
+    gate('tests', `Tests pass ${C.repeat} times in a row`, tf.length ? 'fail' : known.length ? 'unknown' : trows.length ? 'pass' : green ? 'none' : 'unknown', tf.length ? `${tf.length} problem${tf.length > 1 ? 's' : ''}` : known.length ? 'they already fail without this change' : trows.length ? trows.map((r) => r.note).join(', ') : green ? 'no tests to run' : 'blocked by a failed install', { failures: tf, warnings: known, rows: trows });
 
     // Tests written before this PR did not know what the PR would do, so they cannot have been bent to fit it.
     await locked();
@@ -116,12 +161,19 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
     // Raw bytes, so snapshots and binary fixtures survive the round trip.
     function putRaw(root, ref, p) { mkdirSync(dirname(join(root, p)), { recursive: true }); git(root, 'checkout', '-q', ref, '--', p); git(root, 'reset', '-q', '--', p); }
 
+    // Whether any line added or taken away could do something. A line the author excluded still counts.
+    function logic() {
+      const does = (path, text, lines) => { const g = generate(path, text, lines); return g.byLine.length || g.ignored.length; };
+      return removedSrc.length || src.some((f) => does(f.path, show(repo, head, f.path), f.added.map((l) => l.line)) || f.status !== 'A' && does(f.oldPath, show(repo, base, f.oldPath), f.gone));
+    }
+
     // 3. The tests know about this change: they must fail when only the code is taken away.
     await failToPass();
     async function failToPass() {
       const id = 'failtopass', title = 'New tests fail without the change';
       if (intent === 'refactor') return gate(id, title, 'none', 'judged as a refactor');
       if (!C.failToPass) return gate(id, title, 'none', 'turned off in config');
+      if (!logic()) return gate(id, title, 'none', 'only comments, types or text changed, so there is nothing new to test');
       if (!src.length && !removedSrc.length) return gate(id, title, 'none', 'no source changed');
       if (!green) return gate(id, title, 'unknown', 'blocked: tests must pass first');
       const res = [], fails = [], warns = []; let blocked = 0;
@@ -130,10 +182,10 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
         if (!hasSrc || !p.commands.test) continue;
         const live = mine.filter((f) => f.status !== 'D');
         if (!live.length) { warns.push({ what: `\`${p.dir}\`: code changed but no test did.`, fix: 'Fine if existing tests already pin these lines (see the next check). Otherwise add one.' }); continue; }
-        const bp = existsSync(join(B, p.dir)) ? applyOverrides(detectProject(B, p.dir), config) : null;
+        const bp = await before(p);
         if (!bp?.commands.test) { res.push(`\`${p.dir}\` had no test command before this PR`); continue; }
-        const ins = await install(B, bp); if (ins && !ins.ok) { blocked++; notChecked.push(`fail-to-pass for \`${p.dir}\`: the base branch does not install.`); continue; }
-        if (!(await run(B, p.dir, bp.commands.test)).ok) { blocked++; notChecked.push(`fail-to-pass for \`${p.dir}\`: tests were already failing on the base branch.`); continue; }
+        if (!bp.ready) { blocked++; notChecked.push(`fail-to-pass for \`${p.dir}\`: the base branch does not install.`); continue; }
+        if (!(await oldSuite(p, bp)).ok) { blocked++; notChecked.push(`fail-to-pass for \`${p.dir}\`: tests were already failing on the base branch.`); continue; }
         for (const f of live) { put(B, f.path, show(repo, head, f.path)); if (f.oldPath !== f.path) rmSync(join(B, f.oldPath), { force: true }); }
         const r = await run(B, p.dir, bp.commands.test);
         git(B, 'checkout', '-q', '--force', base); git(B, 'clean', '-fdq', '-e', 'node_modules', '-e', '.venv');
