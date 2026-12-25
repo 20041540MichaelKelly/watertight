@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -8,6 +8,7 @@ import { apply, bare, elsewhere, generate, mask, newNames, pick } from '../src/m
 import { integrity } from '../src/integrity.mjs';
 import { detectProject, poetryTests, isSource, isTest, isUi, loadConfig } from '../src/detect.mjs';
 import { failing, fresh, holds, quickTests } from '../src/gates.mjs';
+import { managers } from '../src/exec.mjs';
 import { parseHunks } from '../src/git.mjs';
 import { annotations, markdown } from '../src/report.mjs';
 
@@ -169,4 +170,18 @@ test('hostile output cannot break out of the report or the annotations', () => {
   const r = { verdict: 'fail', head: 'a'.repeat(40), base: 'b'.repeat(40), ms: 1, notChecked: [], gates: [{ id: 'x', title: 'T', status: 'fail', summary: 's', failures: [{ path: 'a,b.js', line: 1, what: 'w\n::warning::x', output: '```\n# hi' }] }] };
   assert.ok(markdown(r).includes('````\n   ```\n   # hi\n   ````'));
   assert.equal(annotations(r).join('\n').split('\n').length, 1);
+});
+
+test('a project gets the Yarn or pnpm its package.json names', () => {
+  const root = mkdtempSync(join(tmpdir(), 'wt-pm-')), bin = join(root, 'bin'), was = process.env.PATH, put = (p, t) => { mkdirSync(join(root, p, '..'), { recursive: true }); writeFileSync(join(root, p), t); chmodSync(join(root, p), 0o755); };
+  try {
+    put('bin/yarn', '#!/bin/sh'); put('bin/corepack', '#!/bin/sh\ntouch "$3/yarn"');
+    process.env.PATH = `${bin}:/usr/bin:/bin`;
+    const at = (pkg, dir) => { put('p/package.json', pkg); return managers(join(root, 'p'), dir); };
+    assert.equal(at('{}'), ''); assert.equal(at('{"packageManager":"yarn@1.22.19"}'), '');
+    const d = at('{"packageManager": "yarn@4.10.0+sha512.8d"}'); assert.match(d, /watertight-bin-/);
+    mkdirSync(join(root, 'p/packages/a'), { recursive: true }); assert.equal(at('{"packageManager":"pnpm@10.0.0"}', 'packages/a'), d);
+    put('bin/pnpm', '#!/bin/sh'); assert.equal(at('{"packageManager":"pnpm@10.0.0"}'), '');
+    put('p/.yarn/releases/yarn-4.cjs', ''); assert.equal(at('{"packageManager":"yarn@4.10.0"}'), '');
+  } finally { process.env.PATH = was; rmSync(root, { recursive: true, force: true }); }
 });

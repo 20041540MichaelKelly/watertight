@@ -7,13 +7,13 @@ import { apply, bare, generate, newNames, pick } from './mutate.mjs';
 import { compareViews, findChrome, httpProbe, openChrome, pageProbe, withApp } from './probe.mjs';
 import { callAll, candidates, functionsIn, grid, langOf, literals, pyList, showCall, siblings } from './behaviour.mjs';
 import { parseSpec, matches } from './spec.mjs';
-import { folder, quote, sh } from './exec.mjs';
+import { COREPACK, folder, managers, quote, sh } from './exec.mjs';
 
 const ABOUT_TIME = /time|date|zone|\butc|\blocal|clock|hour|\bday/i;
 const MISSING = /Cannot find module|ERR_MODULE_NOT_FOUND|Failed to resolve import|does not provide an export|is not exported|undefined: \w|has no field or method|ImportError|ModuleNotFoundError|AttributeError: module|is not a function|is not defined/;
 const tail = (s, n = 25) => s.replace(/\u001b\[[0-9;]*m/g, '').trimEnd().split('\n').slice(-n).join('\n').slice(-3000);
 // Each worktree gets its own Python environment, or an editable install of one would shadow the other.
-const venv = (root, dir) => { const bin = join(root, dir, '.venv', 'bin'); return existsSync(bin) ? { PATH: `${bin}:${process.env.PATH}` } : undefined; };
+const venv = (root, dir) => { const bin = join(root, dir, '.venv', 'bin'), js = managers(root, dir), on = [existsSync(bin) && bin, js].filter(Boolean); return on.length ? { PATH: [...on, process.env.PATH].join(':'), ...(js ? COREPACK : {}) } : undefined; };
 // What the new version prints that the old one did not. Line numbers and times move by themselves, so numbers are not compared.
 export function fresh(now, was, roots = []) {
   const NOISE = /^\s*$|^(go: (downloading|finding)|npm (warn|notice|info)|Downloading |Collecting |Installing |Found \d+ (error|problem)|\W*\d+ problems?)/i;
@@ -285,7 +285,7 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       if (total > chosen.length) notChecked.push(`${total - chosen.length} further possible breakages (the cap is ${C.maxMutants}).`);
       for (const line of new Set(elsewhere.map((x) => `${x.path}:${x.line}`))) notChecked.push(`${line} depends on which version or system it runs on, and the tests ran on one.`);
       if (cut) notChecked.push(`${cut} planned breakages: the ${C.mutationMinutes}-minute budget ran out.`);
-      for (const x of before) warnings.push({ path: x.path, line: x.line, what: `Tests still pass when this line is broken (${x.label}). That part of the line is not new, so it does not count against this change.`, before: x.before, after: x.after || '(line removed)', fix: 'Add an assertion that fails for the broken version, if this matters here.' });
+      for (const [x, ...more] of Object.values(Object.groupBy(before, (x) => `${x.path}:${x.line}`))) warnings.push({ path: x.path, line: x.line, what: `Tests still pass when this line is broken (${[x, ...more].map((m) => m.label).join('; ')}). That part of the line is not new, so it does not count against this change.`, before: x.before, after: x.after || '(line removed)', fix: 'Add an assertion that fails for the broken version, if this matters here.' });
       const perLine = Object.values(Object.groupBy(alive, (x) => `${x.path}:${x.line}`));
       const failures = perLine.map(([x, ...more]) => ({ path: x.path, line: x.line, what: `Tests still pass when this line is broken (${x.label}).${more.length ? ` Also uncaught here: ${more.map((m) => m.label).join('; ')}.` : ''}`, before: x.before, after: x.after || '(line removed)', fix: 'Add an assertion that fails for the broken version.' }));
       const ok = score >= C.mutationScore, enough = tried && cut <= tried;

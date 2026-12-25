@@ -1,8 +1,8 @@
 // Runs shell commands with a hard timeout, killing the whole process tree.
-import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 // What is running and what was made, so that being stopped half way leaves neither behind.
 const live = new Set(), made = new Set();
@@ -45,6 +45,28 @@ export function sh(cmd, { cwd, timeoutMs = 600_000, env } = {}) {
     p.on('exit', (code) => setTimeout(() => finish(code), 30));
   });
 }
+
+const has = (name) => process.env.PATH.split(':').some((d) => d && existsSync(join(d, name)));
+let shims;
+/**
+ * The folder with the Yarn or pnpm that a project's package.json names, if this machine's own will not do.
+ * Yarn 1, which most machines have, stops when it sees a newer one named, and GitHub's runners have no pnpm.
+ */
+export function managers(root, dir = '.') {
+  let m;
+  for (let d = join(root, dir); ; d = dirname(d)) {
+    try { m = /"packageManager"\s*:\s*"(yarn|pnpm)@(\d+)/.exec(readFileSync(join(d, 'package.json'), 'utf8')); } catch { /* none here */ }
+    if (existsSync(join(d, '.yarn', 'releases'))) return '';
+    if (m || d === root || d === dirname(d)) break;
+  }
+  if (!m || has(m[1]) && (m[1] !== 'yarn' || m[2] === '1')) return '';
+  if (shims === undefined) {
+    shims = '';
+    if (has('corepack')) try { const d = folder('watertight-bin-'); execFileSync('corepack', ['enable', '--install-directory', d], { stdio: 'ignore' }); shims = d; process.on('exit', () => rmSync(d, { recursive: true, force: true })); } catch { /* no Corepack to ask */ }
+  }
+  return shims;
+}
+export const COREPACK = { COREPACK_ENABLE_DOWNLOAD_PROMPT: '0', COREPACK_ENABLE_AUTO_PIN: '0', COREPACK_ENABLE_STRICT: '0' };
 
 export function killTree(pid) { try { process.kill(-pid, 'SIGKILL'); } catch { /* already gone */ } }
 export const quote = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`;
