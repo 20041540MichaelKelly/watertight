@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -8,10 +8,25 @@ import { apply, bare, elsewhere, generate, mask, newNames, pick } from '../src/m
 import { integrity } from '../src/integrity.mjs';
 import { detectProject, poetryTests, isSource, isTest, isUi, loadConfig } from '../src/detect.mjs';
 import { failing, fresh, holds, quickTests } from '../src/gates.mjs';
+import { managers } from '../src/exec.mjs';
 import { parseHunks } from '../src/git.mjs';
 import { annotations, markdown } from '../src/report.mjs';
 
 const muts = (path, src, lines = src.split('\n').map((_, i) => i + 1)) => generate(path, src, lines).byLine.flat().map((x) => apply(src, x));
+
+test('only the part of a line that is new counts against a change', () => {
+  const { added, was } = parseHunks('diff --git a/x b/x\n@@ -1,3 +1,4 @@\n-  i, _, ok = f(i, true, x > 1)\n-if (a) {\n-go(1)\n+    i, value, ok = f(i, true, x > 2)\n+if (a) {\n+quite = different + 1\n+  go(1);');
+  assert.deepEqual(added.map((l) => was.get(l.line)), ['  i, _, ok = f(i, true, x > 1)', 'if (a) {', undefined, 'go(1)']);
+  const parts = (old, now) => { const ms = generate('a.go', now, [1], new Map([[1, old]])).byLine[0] ?? []; return Object.fromEntries(ms.map((x) => [x.label, !!x.old])); };
+  assert.deepEqual(parts('  x = f(i, true, 1)', '    y = f(i, true, 1)'), { 'true → false': true, '1 → 2': true });
+  assert.deepEqual(parts('x = f(i, true, 1)', 'x = f(i, true, 10)'), { 'true → false': true, '10 → 11': false });
+  assert.deepEqual(parts('x = a < b', 'x = a <= b'), { '<= → <': false });
+  assert.deepEqual(parts('x = a && b', 'x = a && b'), { '&& → ||': true });
+  assert.deepEqual(parts('if a && b {', 'if a {'), { 'condition negated': false });
+  assert.deepEqual(parts('if ok(a) {', '\tif ok(a) {'), { 'condition negated': true });
+  assert.deepEqual(generate('a.go', 'x = a && b && c', [1], new Map([[1, 'x = a && b']])).byLine[0].filter((x) => x.old).length, 1);
+  assert.deepEqual(parts('i, _, ok = f(i, true, x > 1)', 'i, value, ok = f(i, true, x > 2)'), { 'true → false': true, '> → >=': true, '2 → 3': false });
+});
 
 test('lines that depend on which version or system runs them are known', () => {
   const at = (s) => [...elsewhere(s.split('\n'))];
@@ -130,7 +145,7 @@ test('only new complaints count: moved lines, times and downloads do not', () =>
   assert.deepEqual(fresh('/w/head/a.js:9:1 unused b\n/w/head/a.js:12:1 unused b\nFound 2 errors.', was, ['/w/head', '/w/base']), ['/a.js:12:1 unused b']);
 });
 test('hunk line numbers, including lines that look like headers', () => {
-  assert.deepEqual(parseHunks('diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,0 +5,2 @@\n+++ y\n+b'), { added: [{ line: 5, text: '++ y' }, { line: 6, text: 'b' }], removed: [], gone: [] });
+  assert.deepEqual(parseHunks('diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,0 +5,2 @@\n+++ y\n+b'), { added: [{ line: 5, text: '++ y' }, { line: 6, text: 'b' }], removed: [], gone: [], was: new Map() });
   assert.deepEqual(parseHunks('diff --git a/x b/x\n@@ -7,2 +7 @@\n-a\n-b\n+c').gone, [7, 8]);
 });
 const file = (path, added = [], o = {}) => ({ path, oldPath: path, status: 'M', added: added.map((text, i) => ({ line: i + 1, text })), removed: [], ...o });
@@ -155,4 +170,18 @@ test('hostile output cannot break out of the report or the annotations', () => {
   const r = { verdict: 'fail', head: 'a'.repeat(40), base: 'b'.repeat(40), ms: 1, notChecked: [], gates: [{ id: 'x', title: 'T', status: 'fail', summary: 's', failures: [{ path: 'a,b.js', line: 1, what: 'w\n::warning::x', output: '```\n# hi' }] }] };
   assert.ok(markdown(r).includes('````\n   ```\n   # hi\n   ````'));
   assert.equal(annotations(r).join('\n').split('\n').length, 1);
+});
+
+test('a project gets the Yarn or pnpm its package.json names', () => {
+  const root = mkdtempSync(join(tmpdir(), 'wt-pm-')), bin = join(root, 'bin'), was = process.env.PATH, put = (p, t) => { mkdirSync(join(root, p, '..'), { recursive: true }); writeFileSync(join(root, p), t); chmodSync(join(root, p), 0o755); };
+  try {
+    put('bin/yarn', '#!/bin/sh'); put('bin/corepack', '#!/bin/sh\ntouch "$3/yarn"');
+    process.env.PATH = `${bin}:/usr/bin:/bin`;
+    const at = (pkg, dir) => { put('p/package.json', pkg); return managers(join(root, 'p'), dir); };
+    assert.equal(at('{}'), ''); assert.equal(at('{"packageManager":"yarn@1.22.19"}'), '');
+    const d = at('{"packageManager": "yarn@4.10.0+sha512.8d"}'); assert.match(d, /watertight-bin-/);
+    mkdirSync(join(root, 'p/packages/a'), { recursive: true }); assert.equal(at('{"packageManager":"pnpm@10.0.0"}', 'packages/a'), d);
+    put('bin/pnpm', '#!/bin/sh'); assert.equal(at('{"packageManager":"pnpm@10.0.0"}'), '');
+    put('p/.yarn/releases/yarn-4.cjs', ''); assert.equal(at('{"packageManager":"yarn@4.10.0"}'), '');
+  } finally { process.env.PATH = was; rmSync(root, { recursive: true, force: true }); }
 });

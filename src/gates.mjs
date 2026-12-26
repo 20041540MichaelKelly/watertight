@@ -7,12 +7,13 @@ import { apply, bare, generate, newNames, pick } from './mutate.mjs';
 import { compareViews, findChrome, httpProbe, openChrome, pageProbe, withApp } from './probe.mjs';
 import { callAll, candidates, functionsIn, grid, langOf, literals, pyList, showCall, siblings } from './behaviour.mjs';
 import { parseSpec, matches } from './spec.mjs';
-import { folder, quote, sh } from './exec.mjs';
+import { COREPACK, folder, managers, quote, sh } from './exec.mjs';
 
+const ABOUT_TIME = /time|date|zone|\butc|\blocal|clock|hour|\bday/i;
 const MISSING = /Cannot find module|ERR_MODULE_NOT_FOUND|Failed to resolve import|does not provide an export|is not exported|undefined: \w|has no field or method|ImportError|ModuleNotFoundError|AttributeError: module|is not a function|is not defined/;
 const tail = (s, n = 25) => s.replace(/\u001b\[[0-9;]*m/g, '').trimEnd().split('\n').slice(-n).join('\n').slice(-3000);
 // Each worktree gets its own Python environment, or an editable install of one would shadow the other.
-const venv = (root, dir) => { const bin = join(root, dir, '.venv', 'bin'); return existsSync(bin) ? { PATH: `${bin}:${process.env.PATH}` } : undefined; };
+const venv = (root, dir) => { const bin = join(root, dir, '.venv', 'bin'), js = managers(root, dir), on = [existsSync(bin) && bin, js].filter(Boolean); return on.length ? { PATH: [...on, process.env.PATH].join(':'), ...(js ? COREPACK : {}) } : undefined; };
 // What the new version prints that the old one did not. Line numbers and times move by themselves, so numbers are not compared.
 export function fresh(now, was, roots = []) {
   const NOISE = /^\s*$|^(go: (downloading|finding)|npm (warn|notice|info)|Downloading |Collecting |Installing |Found \d+ (error|problem)|\W*\d+ problems?)/i;
@@ -228,9 +229,13 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
         if (!holds(await oldSuite(p, bp), p.before)) { res.push('tests that failed on the old code pass now'); continue; }
         for (const f of live) { put(B, f.path, show(repo, head, f.path)); if (f.oldPath !== f.path) rmSync(join(B, f.oldPath), { force: true }); }
         // On the old code a new test may never end: the change may be what ends it.
-        const r = await run(B, p.dir, bp.commands.test, Math.max(60_000, (p.testMs ?? 0) * 4));
+        const long = Math.max(60_000, (p.testMs ?? 0) * 4), r = await run(B, p.dir, bp.commands.test, long);
+        // Machines that run checks are on UTC, where a mistake with time zones cannot be seen.
+        const away = 'export TZ=America/New_York; ', zoned = holds(r, p.before) && ABOUT_TIME.test([...src, ...removedSrc].flatMap((f) => [...f.removed, ...f.added.map((l) => l.text)]).join('\n'))
+          && !holds(await run(B, p.dir, away + bp.commands.test, long), p.before) && holds(await run(H, p.dir, away + p.commands.test, long), p.before);
         git(B, 'checkout', '-q', '--force', base); git(B, 'clean', '-fdq', '-e', 'node_modules', '-e', '.venv');
-        if (holds(r, p.before)) (w === 'logic' ? fails : warns).push({ path: live[0].path, line: live[0].added[0]?.line ?? 1, what: `The new tests pass on the old code too, so they do not test this change: ${live.map((f) => '`' + f.path + '`').join(', ')}.`, fix: 'Assert the behaviour that is new. If nothing should change, label the PR `refactor`.' });
+        if (zoned) res.push('away from UTC, they fail on the old code and pass on the new');
+        else if (holds(r, p.before)) (w === 'logic' ? fails : warns).push({ path: live[0].path, line: live[0].added[0]?.line ?? 1, what: `The new tests pass on the old code too, so they do not test this change: ${live.map((f) => '`' + f.path + '`').join(', ')}.`, fix: 'Assert the behaviour that is new. If nothing should change, label the PR `refactor`.' });
         else res.push(MISSING.test(r.out) ? 'they fail on the old code, but only because the new code is missing there (weak evidence)' : 'they fail on the old code and pass on the new');
       }
       gate(id, title, fails.length ? 'fail' : blocked ? 'unknown' : warns.length ? 'warn' : res.length ? 'pass' : 'none', fails.length ? 'the evidence does not depend on the change' : blocked ? 'base branch is not healthy enough to compare' : [...new Set(res)].join('; ') || (warns.length ? 'needs a look' : 'nothing to compare'), { failures: fails, warnings: warns });
@@ -251,11 +256,13 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       if (!src.length) return gate(id, title, 'none', 'no source changed');
       if (!green) return gate(id, title, 'unknown', 'blocked: tests must pass first');
       const lines = [], ignored = [];
-      for (const f of src) { const g = generate(f.path, readFileSync(join(H, f.path), 'utf8'), f.added.map((l) => l.line)); lines.push(...g.byLine); ignored.push(...g.ignored); }
-      const chosen = pick(lines, C.maxMutants), total = lines.reduce((n, l) => n + l.length, 0);
+      for (const f of src) { const g = generate(f.path, readFileSync(join(H, f.path), 'utf8'), f.added.map((l) => l.line), f.was); lines.push(...g.byLine); ignored.push(...g.ignored); }
+      const part = (old) => lines.map((l) => l.filter((x) => !!x.old === old)).filter((l) => l.length), chosen = pick(part(false), C.maxMutants);
+      chosen.push(...pick(part(true), C.maxMutants - chosen.length));
+      const total = lines.reduce((n, l) => n + l.length, 0);
       const warnings = ignored.map((x) => ({ ...x, what: `Excluded from this check by the author: ${x.reason}` }));
       if (!chosen.length) return gate(id, title, warnings.length ? 'warn' : 'none', 'the changed lines have no logic to break', { warnings });
-      const end = Date.now() + C.mutationMinutes * 60_000, killed = [], alive = [], invalid = [], elsewhere = [];
+      const end = Date.now() + C.mutationMinutes * 60_000, killed = [], alive = [], invalid = [], elsewhere = [], before = [];
       for (const x of chosen) {
         if (Date.now() > end) break;
         const p = projects.find((q) => q.dir === projectDirFor(H, x.path)), file = join(H, x.path), orig = readFileSync(file, 'utf8');
@@ -269,13 +276,16 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
           const cmd = p.mutationTest ? p.mutationTest.replaceAll('{file}', quote(rel)) : p.commands.test;
           // The tests that came with the change are the likeliest to notice, so a slow suite is only run in full if they do not.
           if (p.quick && !holds(await run(H, p.dir, p.quick.cmd, p.quick.ms * 3 + 5000), p.before)) { killed.push(x); continue; }
-          (holds(await run(H, p.dir, cmd, Math.max(10_000, p.testMs * 3 + 5000)), p.before) ? (x.elsewhere ? elsewhere : alive) : killed).push(x);
+          (holds(await run(H, p.dir, cmd, Math.max(10_000, p.testMs * 3 + 5000)), p.before) ? (x.elsewhere ? elsewhere : x.old ? before : alive) : killed).push(x);
         } finally { writeFileSync(file, orig); }
       }
-      const tried = killed.length + alive.length, score = tried ? killed.length / tried : 0, cut = chosen.length - tried - invalid.length - elsewhere.length;
+      // If nothing at all was noticed, the tests do not reach these lines, whichever part of them is new.
+      if (!killed.length && !alive.length) alive.push(...before.splice(0));
+      const tried = killed.length + alive.length, score = tried ? killed.length / tried : 0, cut = chosen.length - tried - invalid.length - elsewhere.length - before.length;
       if (total > chosen.length) notChecked.push(`${total - chosen.length} further possible breakages (the cap is ${C.maxMutants}).`);
       for (const line of new Set(elsewhere.map((x) => `${x.path}:${x.line}`))) notChecked.push(`${line} depends on which version or system it runs on, and the tests ran on one.`);
       if (cut) notChecked.push(`${cut} planned breakages: the ${C.mutationMinutes}-minute budget ran out.`);
+      for (const [x, ...more] of Object.values(Object.groupBy(before, (x) => `${x.path}:${x.line}`))) warnings.push({ path: x.path, line: x.line, what: `Tests still pass when this line is broken (${[x, ...more].map((m) => m.label).join('; ')}). That part of the line is not new, so it does not count against this change.`, before: x.before, after: x.after || '(line removed)', fix: 'Add an assertion that fails for the broken version, if this matters here.' });
       const perLine = Object.values(Object.groupBy(alive, (x) => `${x.path}:${x.line}`));
       const failures = perLine.map(([x, ...more]) => ({ path: x.path, line: x.line, what: `Tests still pass when this line is broken (${x.label}).${more.length ? ` Also uncaught here: ${more.map((m) => m.label).join('; ')}.` : ''}`, before: x.before, after: x.after || '(line removed)', fix: 'Add an assertion that fails for the broken version.' }));
       const ok = score >= C.mutationScore, enough = tried && cut <= tried;
