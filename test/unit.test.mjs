@@ -197,3 +197,8 @@ test('a project gets the Yarn or pnpm its package.json names', () => {
     put('p/.yarn/releases/yarn-4.cjs', ''); assert.equal(at('{"packageManager":"yarn@4.10.0"}'), '');
   } finally { process.env.PATH = was; rmSync(root, { recursive: true, force: true }); }
 });
+test('numbers and booleans in a type are left alone', () => {
+  const labels = (t) => generate('a.ts', t, [1]).byLine.flat().map((x) => x.label);
+  for (const t of ['function near(parts: Part[], by: 1 | -1): string[] {', 'type Side = 1 | 2;', 'const a = x as 1 | 2;']) assert.deepEqual(labels(t), [], t);
+  assert.deepEqual(labels('const f = flags | 4;'), ['4 → 5']); assert.deepEqual(labels('let q: true | null = go(3);'), ['3 → 4']); assert.deepEqual(labels('const z = ok ? 1 : 2;'), ['1 → 2', '2 → 3']);
+});

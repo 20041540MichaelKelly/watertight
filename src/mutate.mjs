@@ -82,6 +82,9 @@ function matching(s, open) {
   return -1;
 }
 
+// `by: 1 | -1` is a type. Nothing of it is left when the code runs, so no test could notice it change.
+const UNION = /(?:\btype\s+[\w$<>, ]+=|[:<]|\bas\b)\s*\|?\s*(?:[\w$.\u0001'"`-]+(?:\[\])?\s*\|(?!\|)\s*)+[\w$.\u0001'"`-]+/g;
+
 // All candidate mutants for one line: [{line, start, end, replacement, label}] with offsets into the file.
 function mutantsForLine(text, m, off, line, lang) {
   if (!m.replace(/\u0001/g, '').trim() || ARID.some((r) => r.test(text))) return [];
@@ -109,7 +112,8 @@ function mutantsForLine(text, m, off, line, lang) {
   }
   for (const [re, r] of [...SWAPS, ...WORDS[lang]]) for (const h of m.matchAll(re)) add(h.index, h.index + h[0].length, r, `${h[0]} → ${r}`);
   for (const h of m.matchAll(/(?<![\w.$#-])\d+(?![\w.])/g)) add(h.index, h.index + h[0].length, String(+h[0] + 1), `${h[0]} → ${+h[0] + 1}`);
-  return out;
+  const types = lang === 'js' ? [...m.matchAll(UNION)].map((u) => [off + u.index, off + u.index + u[0].length]) : [];
+  return out.filter((x) => !/^(\d+|true|false) → /.test(x.label) || !types.some(([a, b]) => x.start >= a && x.end <= b));
 }
 // Asking which version or system this is. Only one of the answers can be had here, so the tests can say nothing about the others.
 const WHICH = /\bsys\.(version_info|platform|implementation)\b|\bos\.name\b|\bplatform\.\w+\(|\bPY_?\d[\d_]*(_PLUS)?\b|\bTYPE_CHECKING\b|\bprocess\.(platform|arch|versions?)\b|\bruntime\.(GOOS|GOARCH|Version)\b/;
