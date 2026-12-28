@@ -8,13 +8,15 @@ It runs your project as it was and as it would be, and answers these:
 | --- | --- |
 | Tests and CI not weakened | Looks for skipped tests, silenced linters and edits to CI |
 | Commands pass | Runs your own lint, type check and build |
-| Tests pass, every time | Runs them three times, so a flaky one shows |
+| Tests pass, every time | Runs them three times, so a flaky one shows. If they take over a minute, all of them run once and the ones nearest to the change three times |
 | The original tests still pass | Runs the tests as they were on the new code |
 | New tests fail without the change | Runs the new tests on the old code |
 | Tests notice when changed lines break | Breaks each changed line on purpose and runs the tests again. Only the part of a line that is new counts against the change |
 | Old and new code compared | Calls the changed functions on both versions and shows what answers differently |
 | The running app behaves | Starts it and asks it, or opens it in Chrome, if you say how |
 | Matches the issue's examples | Calls your code with the examples written in the linked issue |
+
+In a workspace, a package with no tests of its own is proven by the tests at the root. Browser tests are left out, and said to be, where no browser is installed.
 
 It works for JavaScript, TypeScript, Go and Python. It needs Node 22, has no dependencies and uses no AI.
 

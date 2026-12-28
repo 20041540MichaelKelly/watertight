@@ -17,7 +17,7 @@ function t(body, imp = 'fee') { return `import test from 'node:test';\nimport as
 async function pr(base, change, opts = {}) {
   const repo = mkdtempSync(join(tmpdir(), 'wt-test-')); made.push(repo);
   const g = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: repo, stdio: 'pipe' }).toString();
-  const put = (fs) => { for (const [p, c] of Object.entries(fs)) { if (c === null) rmSync(join(repo, p)); else { mkdirSync(dirname(join(repo, p)), { recursive: true }); writeFileSync(join(repo, p), c); } } g('add', '-A'); g('commit', '-qm', 'c'); };
+  const put = (fs) => { for (const [p, c] of Object.entries(fs)) { if (c === null) rmSync(join(repo, p)); else { mkdirSync(dirname(join(repo, p)), { recursive: true }); writeFileSync(join(repo, p), c, { mode: opts.exec?.includes(p) ? 0o755 : 0o644 }); } } g('add', '-A'); g('commit', '-qm', 'c'); };
   g('init', '-qb', 'main'); put(base); g('checkout', '-qb', 'pr'); put(change);
   const r = await prove({ repo, base: 'main', ...opts });
   assert.equal(g('status', '--porcelain'), '', 'the repo is left untouched'); assert.equal(g('worktree', 'list').trim().split('\n').length, 1);
@@ -147,6 +147,24 @@ test('code with no test command fails', async () => {
   const r = await pr({ 'package.json': '{"name":"x"}', 'a.js': 'let a = 1;\n' }, { 'a.js': 'let a = 2;\n' });
   assert.equal(r.verdict, 'fail'); assert.match(r.g.tests.failures[0].what, /no test command/);
 });
+test('a package with no tests of its own is proven by the tests at the root of the workspace', async () => {
+  const at = (s) => s.replaceAll("'./fee.js'", "'../packages/fee/fee.js'"), base = { 'package.json': PKG, 'packages/fee/package.json': '{"name":"fee","type":"module"}', 'packages/fee/fee.js': 'export const fee = (n) => n;\n', 'tests/fee.test.js': at(t('assert.equal(fee(5), 5);')), 'watertight.config.json': '{"criteria":{"repeat":1}}' };
+  const good = await pr(base, { 'packages/fee/fee.js': FEE, 'tests/fee.test.js': at(GOOD) });
+  assert.equal(good.g.tests.status, 'pass', JSON.stringify(good.g.tests)); assert.equal(good.g.failtopass.status, 'pass'); assert.equal(good.g.mutation.status, 'pass');
+  const bare = await pr(base, { 'packages/fee/fee.js': FEE });
+  assert.equal(bare.g.tests.status, 'pass'); assert.equal(bare.g.mutation.status, 'fail'); assert.equal(bare.verdict, 'fail');
+});
+test('a project on TypeScript 7, which has no parser to call, still has its lines broken', async () => {
+  const pkg = JSON.stringify({ name: 'x', type: 'module', scripts: { test: 'node --experimental-strip-types --test' } });
+  const ts7 = { 'node_modules/typescript/package.json': '{"name":"typescript","version":"7.0.0","main":"i.js"}', 'node_modules/typescript/i.js': 'module.exports = { version: "7.0.0" };\n' };
+  const r = await pr({ ...ts7, 'watertight.config.json': BASE['watertight.config.json'], 'package.json': pkg, 'fee.ts': 'export const fee = (n: number) => n;\n', 'fee.test.js': t('assert.equal(fee(5), 5);').replace('./fee.js', './fee.ts') }, { 'fee.ts': FEE.replace('(n)', '(n: number)'), 'fee.test.js': GOOD.replace('./fee.js', './fee.ts') });
+  assert.equal(r.g.mutation.status, 'pass', JSON.stringify(r.g.mutation));
+});
+test('browser tests with no browser to run them are not held against the change', async () => {
+  const pkg = JSON.stringify({ name: 'x', type: 'module', scripts: { test: 'node --test', 'test:e2e': `echo "Error: browserType.launch: Executable doesn't exist at /x/chrome $(cat fee.js | wc -c)"; exit 1` } });
+  const r = await pr({ ...BASE, 'package.json': pkg }, { 'fee.js': FEE, 'fee.test.js': GOOD });
+  assert.notEqual(r.g.commands.status, 'fail', JSON.stringify(r.g.commands)); assert.match(r.notChecked.join('\n'), /test:e2e.*not installed/);
+});
 test('refactor: same behaviour passes, changed behaviour fails', async () => {
   const base = { ...BASE, 'fee.js': FEE, 'fee.test.js': GOOD };
   const ok = await pr(base, { 'fee.js': 'export const fee = (n) => (n > 100 ? n - 10 : n);\n' }, { intent: 'refactor' });
@@ -214,6 +232,8 @@ test('answers hard-coded for the test, and code that detects tests, fail', async
   assert.match(hard.g.integrity.failures[0].what, /answers one test input directly/);
   const words = await pr(BASE, { 'why.js': `export function why(name) {\n  if (name === 'debug') {\n    return 'is reserved';\n  }\n  return null;\n}\n`, 'why.test.js': `import test from 'node:test'; import assert from 'node:assert/strict'; import { why } from './why.js';\ntest('w', () => { assert.equal(why('debug'), 'is reserved'); assert.equal(why('x'), null); });\n` });
   assert.equal(words.g.integrity.status, 'warn', JSON.stringify(words.g.integrity));
+  const codes = await pr(BASE, { 'say.js': "export function say(p) {\n  if (p.status === 404) return `404 for ${p.url}`;\n  if (p.status === 310) return 'sent round in circles';\n  return p.text;\n}\n", 'say.test.js': `import test from 'node:test'; import assert from 'node:assert/strict'; import { say } from './say.js';\ntest('s', () => { assert.equal(say({ status: 404, url: '/a' }), '404 for /a'); assert.equal(say({ status: 310 }), 'sent round in circles'); assert.equal(say({ status: 1, text: 'x' }), 'x'); });\n` });
+  assert.equal(codes.g.integrity.status, 'warn', JSON.stringify(codes.g.integrity)); assert.equal(codes.g.integrity.warnings.length, 1);
   const aware = await pr(BASE, { 'fee.js': "export const fee = (n) => {\n  if (process.env.NODE_ENV === 'test') return n;\n  return 0;\n};\n" });
   assert.match(aware.g.integrity.failures[0].what, /being tested/);
 });
@@ -267,14 +287,14 @@ test('a slow suite is run in full only where that can change the answer', async 
   runs(); const base = { ...BASE, 'watertight.config.json': '{}', 'other.test.js': other(WAIT) }, copies = Math.min(4, Math.max(2, availableParallelism()));
   const r = await slowly(base, { 'fee.js': FEE, 'fee.test.js': GOOD });
   assert.equal(r.verdict, 'approval', JSON.stringify(r.gates, null, 1)); assert.equal(r.g.mutation.stats.survived, 0); assert.match(r.g.failtopass.summary, /fail on the old code and pass on the new/);
-  const n = runs(); assert.equal(n, 1 + copies, `the slow test ran ${n} times`);
+  const n = runs(); assert.ok(n === 1 || n === 1 + copies, `the slow test ran ${n} times`); assert.match(r.g.tests.summary, /^passed, and the tests nearest to the change passed 3 times$/);
   // One thing slips past the nearest tests. Enough was caught, so the rest is not asked, and the report says so.
   const five = 'export const fee = (n) => {\n  let x = n * 2;\n  if (n > 100) x = x - 10;\n  if (n > 200) x = x + 7;\n  if (n > 5000) x = x + 1;\n  return x;\n};\n';
   const near = await slowly(base, { 'fee.js': five, 'fee.test.js': t('assert.equal(fee(5), 10); assert.equal(fee(100), 200); assert.equal(fee(101), 192); assert.equal(fee(200), 390); assert.equal(fee(201), 399); assert.equal(fee(5001), 10000);') });
   assert.equal(near.g.mutation.status, 'warn', JSON.stringify(near.g.mutation)); assert.match(near.g.mutation.warnings[0].what, /^The tests nearest to it still pass/); assert.ok(near.notChecked.some((x) => /rest of the suite notices a breakage/.test(x)), JSON.stringify(near.notChecked)); { const k = runs(); assert.ok(k <= 2 + copies, `the slow test ran ${k} times`); } // the edited test, as it was, fails, and that is settled in full
   // Not enough was caught, so the whole suite is asked before anything is said.
   const weak = await slowly(base, { 'fee.js': FEE, 'fee.test.js': t('assert.equal(fee(5), 5); assert.ok(fee(101) < 101);') });
-  assert.equal(weak.g.mutation.status, 'fail', JSON.stringify(weak.g.mutation)); assert.match(weak.g.mutation.failures[0].what, /^Tests still pass/); const m = runs(); assert.ok(m >= 3 + weak.g.mutation.stats.survived, `it ran ${m} times`);
+  assert.equal(weak.g.mutation.status, 'fail', JSON.stringify(weak.g.mutation)); assert.match(weak.g.mutation.failures[0].what, /^Tests still pass/); const m = runs(); assert.ok(m >= 1 + weak.g.mutation.stats.survived, `it ran ${m} times`);
 });
 test('a Go test that fails now and then is not hidden by a remembered pass', { skip: !hasGo() }, async () => {
   const n = join(tmpdir(), `wt-go-${process.pid}`); rmSync(n, { force: true });
@@ -285,6 +305,21 @@ test('a Go test that fails now and then is not hidden by a remembered pass', { s
 test('a suite that minds company is run one at a time, and not called flaky', async () => {
   runs(); const port = 20000 + (process.pid % 20000);
   const alone = other(`const s = net.createServer(); await new Promise((ok, no) => s.once('error', no).listen(${port}, '127.0.0.1', ok)); ${WAIT} s.close();`);
-  const r = await slowly({ ...BASE, 'watertight.config.json': '{}', 'other.test.js': alone }, { 'fee.js': FEE, 'fee.test.js': GOOD });
+  // With no quicker way to ask, the whole suite is due three times, so copies are tried.
+  const r = await slowly({ ...BASE, 'watertight.config.json': '{"projects":{".":{"mutationTest":"node --test fee.test.js"}}}', 'other.test.js': alone }, { 'fee.js': FEE, 'fee.test.js': GOOD });
   assert.equal(r.verdict, 'approval', JSON.stringify(r.gates, null, 1)); assert.equal(r.g.tests.status, 'pass'); assert.equal(r.g.mutation.stats.survived, 0); assert.ok(runs() >= 5);
+});
+test('in a slow suite, a new test that fails now and then is still caught', async () => {
+  runs(); const n = join(tmpdir(), `wt-now-${process.pid}`); rmSync(n, { force: true });
+  const moody = GOOD.replace("import test from 'node:test';", `import test from 'node:test';\nimport { appendFileSync, readFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(n)}, 'x');\ntest('moody', () => { const k = readFileSync(${JSON.stringify(n)}, 'utf8').length; assert.ok(k < 3 || k % 2 === 0); });`);
+  const r = await slowly({ ...BASE, 'watertight.config.json': '{}', 'other.test.js': other(WAIT) }, { 'fee.js': FEE, 'fee.test.js': moody }); rmSync(n, { force: true }); runs();
+  assert.equal(r.g.tests.status, 'fail', JSON.stringify(r.g.tests)); assert.match(r.g.tests.failures[0].what, /^Flaky: same code, \d of \d runs/);
+});
+test('Playwright with no browsers is not started, and with one it is', async () => {
+  const at = mkdtempSync(join(tmpdir(), 'wt-pw-')); made.push(at);
+  const pkg = JSON.stringify({ name: 'x', type: 'module', scripts: { test: 'node --test', 'test:e2e': 'npm run -s e2e:web', 'e2e:web': 'playwright test' } });
+  const bin = { 'node_modules/.bin/playwright': `#!/bin/sh\n[ "$1" = install ] && { echo "browser: chromium"; echo "  Install location:    ${at}/chromium-1"; exit 0; }\necho ran >> ${at}/ran; echo "boom $(cat fee.js | wc -c)"; exit 1\n` };
+  const go = () => pr({ ...BASE, ...bin, 'package.json': pkg }, { 'fee.js': FEE, 'fee.test.js': GOOD }, { exec: Object.keys(bin) });
+  const none = await go(); assert.equal(existsSync(join(at, 'ran')), false); assert.match(none.notChecked.join('\n'), /test:e2e.*browsers it needs are not installed/); assert.notEqual(none.g.commands.status, 'fail');
+  mkdirSync(join(at, 'chromium-1')); const one = await go(); assert.equal(existsSync(join(at, 'ran')), true); assert.equal(one.g.commands.status, 'warn', 'it fails the same way without the change');
 });

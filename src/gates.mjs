@@ -39,7 +39,7 @@ export function holds(r, before) {
 }
 // A command that runs only some test files, for runners whose way of choosing is known.
 export function quickTests(p, files, read, related = []) {
-  const mine = files.filter((f) => /\.(py|go|[cm]?[jt]sx?)$/.test(f)), list = mine.map(quote).join(' '); if (mine.length > 12) return null;
+  const mine = files.filter((f) => /\.(py|go|[cm]?[jt]sx?)$/.test(f)), list = mine.map(quote).join(' '); if (mine.length > 40) return null;
   if (p.kind === 'go') {
     const names = [...new Set(mine.flatMap((f) => [...read(f).matchAll(/^func (Test\w+)\(/gm)].map((m) => m[1])))], dirs = (fs) => [...new Set(fs.map((f) => './' + dirname(f)))].map(quote).join(' ');
     return names.length && names.length <= 80 ? `go test -run ${quote(`^(${names.join('|')})$`)} ${dirs(mine)}` : related.length ? `go test ${dirs(related)}` : null;
@@ -57,7 +57,7 @@ export const namesakes = (src, tests) => { const want = new Set(src.map(stem)); 
 // How slow a suite has to be before it is worth saving on. The tests of this tool set it to nothing.
 const PACE = Number(process.env.WATERTIGHT_PACE ?? 1);
 const TESTFILE = /[._-](test|spec)s?\.[cm]?[jt]sx?$|(^|\/)test_[^/]*\.py$|_test\.(py|go)$/;
-const ABSENT = /No module named ['"]?(ruff|mypy|pytest)\b|: command not found|could not determine executable to run/;
+const ABSENT = /Executable doesn't exist at |No module named ['"]?(ruff|mypy|pytest)\b|: command not found|could not determine executable to run/;
 const at = (p, cmd) => (p.dir === '.' ? cmd : `${cmd}   (in ${p.dir})`);
 
 // Seaworthy passes its own list, which replaces the config's so the steps are not run twice.
@@ -94,6 +94,15 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
     // A manifest or lockfile change can break a project without touching its source.
     for (const f of files) if (f.status !== 'D' && /(^|\/)(package(-lock)?\.json|pnpm-lock\.yaml|yarn\.lock|go\.(mod|sum)|pyproject\.toml|requirements\.txt|tsconfig[^/]*\.json)$/.test(f.path)) { const d = projectDirFor(H, f.path); if (d !== null && !dirs.includes(d)) dirs.push(d); }
     const projects = dirs.filter((d) => d !== null).map((d) => applyOverrides(detectProject(H, d), config));
+    // Workspaces often keep every test at the root. A package with no test command of its own is proven by the nearest folder above it that has one.
+    const homes = new Map(), proves = (root, d) => !!applyOverrides(detectProject(root, d), config).commands.test;
+    const testedBy = (root, path) => {
+      const own = projectDirFor(root, path); if (own === null) return null;
+      const key = `${root}\0${own}`; if (homes.has(key)) return homes.get(key);
+      let d = own; while (d !== null && !proves(root, d)) d = d === '.' ? null : projectDirFor(root, d);
+      homes.set(key, d ?? own); return d ?? own;
+    };
+    for (const f of src) { const d = testedBy(H, f.path); if (!projects.some((p) => p.dir === d)) projects.push(applyOverrides(detectProject(H, d), config)); }
     for (const f of allSrc) if (projectDirFor(H, f.path) === null) notChecked.push(`${f.path}: no package.json, go.mod or Python project found above it.`);
     const orphan = allSrc.length - src.length;
     const cmdMs = C.commandMinutes * 60_000;
@@ -134,6 +143,15 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       cmdWarns.push({ what: `\`${label}\` already fails without this change`, output: tail(r.out), fix: 'Not caused here, so it does not count against this change. It hides new problems until someone fixes it.' });
       return true;
     };
+    // Playwright without its browsers takes minutes to fail every test. It can say in a second where it would look for them.
+    const rowless = (p, k) => notChecked.push(`\`${at(p, p.commands[k])}\`: the browsers it needs are not installed.`);
+    const noBrowser = async (p) => {
+      let s; try { s = JSON.parse(readFileSync(join(H, p.dir, 'package.json'), 'utf8')).scripts ?? {}; } catch { return false; }
+      const all = (name, deep = 0) => deep > 4 || !s[name] ? '' : s[name] + ' ' + [...s[name].matchAll(/\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:-\S+\s+)*([\w:.-]+)/g)].map((m) => all(m[1], deep + 1)).join(' ');
+      const text = all(/([\w:.-]+)$/.exec(p.commands.e2e)?.[1]); if (!/\bplaywright\s+test\b/.test(text) || /\bplaywright\s+install\b/.test(text)) return false;
+      const r = await run(H, p.dir, 'npx --no-install playwright install --dry-run', 60_000), places = [...r.out.matchAll(/Install location:\s+(\S.*)/g)].map((m) => m[1].trim()).filter((d) => /(chromium|firefox|webkit)/.test(d));
+      return r.ok && places.length > 0 && !places.some((d) => existsSync(d));
+    };
     for (const p of projects) {
       if (p.broken) { cmdFails.push({ what: `${p.dir}: ${p.broken}`, fix: 'Fix the file.' }); continue; }
       const ins = await install(H, p); p.ready = !ins || ins.ok;
@@ -144,6 +162,7 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       }
       if (ins) record(at(p, ins.label ?? p.install.cmd), ins);
       for (const k of ['lint', 'typecheck', 'build', ...Object.keys(p.commands).filter((k) => !['lint', 'typecheck', 'build', 'test'].includes(k))]) {
+        if (k === 'e2e' && p.commands[k] && await noBrowser(p)) { rowless(p, k); continue; }
         if (p.commands[k]) await judged(at(p, p.commands[k]), await run(H, p.dir, p.commands[k]), async () => { const bp = await before(p); return bp?.ready && bp.commands[k] ? run(B, p.dir, bp.commands[k]) : null; }); else if (['lint', 'typecheck'].includes(k) && p.kind !== 'go') notChecked.push(`${k} for \`${p.dir}\`: no command found.`);
       }
     }
@@ -170,8 +189,8 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
     // The tests likeliest to notice a change: the ones that came with it, and the ones named after what it touches.
     async function soonest(p) {
       if (p.mutationTest || !(p.testMs > 3000 * PACE)) return null;
-      const own = tests.filter((f) => f.status !== 'D' && projectDirFor(H, f.path) === p.dir).map((f) => f.path), changed = src.filter((f) => projectDirFor(H, f.path) === p.dir).map((f) => f.path);
-      const all = namesakes(changed, git(H, 'ls-files', '--', p.dir).split('\n').filter((f) => isTest(f) && !own.includes(f) && projectDirFor(H, f) === p.dir));
+      const own = tests.filter((f) => f.status !== 'D' && testedBy(H, f.path) === p.dir).map((f) => f.path), changed = src.filter((f) => testedBy(H, f.path) === p.dir).map((f) => f.path);
+      const all = namesakes(changed, git(H, 'ls-files', '--', p.dir).split('\n').filter((f) => isTest(f) && !own.includes(f) && testedBy(H, f) === p.dir));
       for (const list of all.length ? [[...own, ...all], own] : [own]) {
         const cmd = quickTests(p, list.map((f) => inside(p, f)), text(H, p), changed.map((f) => inside(p, f))); if (!cmd) continue;
         const r = await run(H, p.dir, cmd);
@@ -185,10 +204,10 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
      * against the change: the copies are left alone, and everything runs one at a time.
      */
     async function together(p) {
-      const n = planned.chosen.filter((x) => projectDirFor(H, x.path) === p.dir).length, many = Math.min(4, Math.max(2, availableParallelism()), Math.max(2, n));
-      p.quick = await soonest(p);
-      // Two more runs of the whole suite are due if it passed, and copies take a while to set up.
-      if (n * (p.quick?.ms ?? p.testMs) + (p.before ? 0 : 2 * p.testMs) < 40_000 * PACE) return [];
+      const n = planned.chosen.filter((x) => testedBy(H, x.path) === p.dir).length, many = Math.min(4, Math.max(2, availableParallelism()), Math.max(2, n));
+      if (p.quick === undefined) p.quick = await soonest(p);
+      // The rest of the runs are due if it passed, and copies take a while to set up.
+      if (n * (p.quick?.ms ?? p.testMs) + (p.before || nearby(p) ? 0 : (C.repeat - 1) * p.testMs) < 40_000 * PACE) return [];
       const made = await Promise.all(Array.from({ length: many - 1 }, async (_, i) => {
         const root = join(tmp, `copy${i + 1}`);
         if (!existsSync(root)) git(repo, 'worktree', 'add', '--detach', root, head);
@@ -197,23 +216,35 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       }));
       const roots = [H, ...made.filter(Boolean)]; if (roots.length < 2) return [];
       for (const root of roots) if (kept.length) git(root, 'checkout', '-q', '--force', head, '--', ...kept);
-      const rs = await Promise.all(roots.map((root) => suite(root, p))), soon = p.quick ? await Promise.all(roots.map((root) => run(root, p.dir, p.quick.cmd))) : [];
+      // In a slow suite only the nearest tests are tried side by side, so they alone may be shared out, and a full run gets the machine to itself.
+      p.alone = !!nearby(p);
+      const rs = p.alone ? [] : await Promise.all(roots.map((root) => suite(root, p))), soon = p.quick ? await Promise.all(roots.map((root) => run(root, p.dir, p.quick.cmd))) : [];
       if (![...rs, ...soon].every((r) => holds(r, p.before))) return [];
       p.roots = roots; p.testMs = Math.max(p.testMs, ...rs.map((r) => r.ms));
       return rs;
     }
 
+    // A change makes its own tests flaky, and seldom the thousands of others. So a slow suite is run once, and the tests nearest to the change are the ones repeated.
+    function nearby(p) { return !p.before && p.testMs > 60_000 * PACE && p.quick; }
+
     // 2. The suite passes, and passes every time.
     const tf = [], trows = [], known = []; let green = true, blind = false;
     for (const p of projects) {
-      const code = src.some((f) => projectDirFor(H, f.path) === p.dir);
+      const code = src.some((f) => testedBy(H, f.path) === p.dir);
       if (!p.ready) { green = false; continue; }
       if (!p.commands.test) { if (code) { green = false; tf.push({ what: `\`${p.dir}\` has no test command, so nothing here can be proven.`, fix: 'Add a `test` script, or set one in watertight.config.json.' }); } continue; }
       const rs = [await suite(H, p)]; p.testMs = rs[0].ms;
-      if (rs[0].ok) rs.push(...await together(p));
-      while (rs.length < C.repeat && (rs[0].ok || rs.length < 2)) rs.push(await suite(H, p));
+      if (rs[0].ok && p.testMs > 60_000 * PACE) p.quick = await soonest(p);
+      const near = rs[0].ok && C.repeat > 1 && nearby(p) ? [{ ok: true }] : null; // it passed once to become the quick one
+      if (rs[0].ok) await together(p).then((more) => near || rs.push(...more));
+      while (near && near.length < C.repeat && near.at(-1).ok) near.push(await run(H, p.dir, p.quick.cmd));
+      if (near && !near.at(-1).ok) {
+        green = false; p.green = false; trows.push({ label: at(p, p.quick.cmd), ok: false, ms: p.testMs, note: `${near.length - 1}/${near.length} runs passed` });
+        tf.push({ what: `Flaky: same code, ${near.length - 1} of ${near.length} runs of \`${at(p, p.quick.cmd)}\` passed.`, output: tail(near.at(-1).out), fix: 'Look for shared state, real clocks, random data or unawaited work.' }); continue;
+      }
+      while (!near && rs.length < C.repeat && (rs[0].ok || rs.length < 2)) rs.push(await suite(H, p));
       const ok = rs.filter((r) => r.ok).length; p.testMs = Math.max(p.testMs, ...rs.map((r) => r.ms)); p.green = ok === rs.length;
-      trows.push({ label: at(p, p.commands.test), ok: p.green, ms: p.testMs, note: `${ok}/${rs.length} runs passed` });
+      trows.push({ label: at(p, p.commands.test), ok: p.green, ms: p.testMs, note: near ? `passed, and the tests nearest to the change passed ${near.length} times` : `${ok}/${rs.length} runs passed` });
       if (!p.green) { const sofar = green; green = false; const r = rs.find((x) => !x.ok), bp = ok || r.timedOut ? null : await before(p);
         const was = bp?.ready && bp.commands.test ? await oldSuite(p, bp) : null;
         const worse = was && !was.ok && !was.timedOut ? fresh(r.out, was.out, [H, B]).filter((l) => FAILED.test(l)) : null;
@@ -237,15 +268,16 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       if (!green) return gate(id, title, 'unknown', 'blocked: tests must pass first');
       const items = []; let edited = 0;
       for (const p of projects) {
-        const old = tests.filter((f) => f.status !== 'A' && projectDirFor(f.status === 'D' ? B : H, f.path) === p.dir);
+        const old = tests.filter((f) => f.status !== 'A' && testedBy(f.status === 'D' ? B : H, f.path) === p.dir);
         if (!old.length || !p.commands.test) continue;
         edited += old.length;
         for (const f of old) { putRaw(H, base, f.oldPath); if (f.oldPath !== f.path) rmSync(join(H, f.path), { force: true }); }
         // The other tests have been run already, so the edited ones are asked on their own first.
-        const cmd = p.testMs > 3000 * PACE && old.every((f) => TESTFILE.test(f.oldPath)) && quickTests(p, old.map((f) => inside(p, f.oldPath)), text(H, p)), soon = cmd && await run(H, p.dir, cmd);
+        const own = old.filter((f) => TESTFILE.test(f.oldPath)), cmd = p.testMs > 3000 * PACE && own.length && quickTests(p, own.map((f) => inside(p, f.oldPath)), text(H, p)), soon = cmd && await run(H, p.dir, cmd);
         // If they fail, and pass on their own on the old code, it is the new code that breaks them.
         const alone = soon && !soon.ok && !soon.timedOut && (await before(p))?.ready && (await run(B, p.dir, cmd)).ok;
-        const r = soon?.ok || alone ? soon : await run(H, p.dir, p.commands.test);
+        // Anything might read a fixture, so if one was edited, passing takes the whole suite.
+        const r = soon?.ok && own.length === old.length || alone ? soon : await run(H, p.dir, p.commands.test);
         for (const f of old) { if (f.status === 'D' || f.oldPath !== f.path) rmSync(join(H, f.oldPath), { force: true }); if (f.status !== 'D') putRaw(H, head, f.path); }
         if (!holds(r, p.before)) { const f = old.find((x) => r.out.includes(x.path.split('/').at(-1))) ?? old[0]; items.push({ path: f.path, line: f.added[0]?.line ?? 1, what: `This PR ${f.status === 'D' ? 'deleted' : 'edited'} ${old.map((x) => '`' + x.path + '`').join(', ')}. The original version fails on the new code.`, ...(f.removed.length ? { before: f.removed[0].trim(), after: f.added[0]?.text.trim() ?? '(removed)' } : {}), output: tail(r.out, 14), fix: intent === 'refactor' ? 'A refactor should pass the tests it started with.' : 'Fix the code. If the old expectation really is out of date, a person has to say so.' }); }
       }
@@ -282,7 +314,7 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       const fresh = () => { git(B, 'checkout', '-q', '--force', base); git(B, 'clean', '-fdq', '-e', 'node_modules', '-e', '.venv'); };
       const failed = (r) => (MISSING.test(r.out) ? 'they fail on the old code, but only because the new code is missing there (weak evidence)' : 'they fail on the old code and pass on the new');
       for (const p of projects) {
-        const mine = tests.filter((f) => projectDirFor(f.status === 'D' ? B : H, f.path) === p.dir), hasSrc = [...src, ...removedSrc].some((f) => projectDirFor(f.status === 'D' ? B : H, f.path) === p.dir);
+        const mine = tests.filter((f) => testedBy(f.status === 'D' ? B : H, f.path) === p.dir), hasSrc = [...src, ...removedSrc].some((f) => testedBy(f.status === 'D' ? B : H, f.path) === p.dir);
         if (!hasSrc || !p.commands.test) continue;
         const live = mine.filter((f) => f.status !== 'D');
         if (!live.length) { warns.push({ what: `\`${p.dir}\`: code changed but no test did.`, fix: 'Fine if existing tests already pin these lines (see the next check). Otherwise add one.' }); continue; }
@@ -290,13 +322,14 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
         if (!bp?.commands.test) { res.push(`\`${p.dir}\` had no test command before this PR`); continue; }
         if (!bp.ready) { blocked++; notChecked.push(`fail-to-pass for \`${p.dir}\`: the base branch does not install.`); continue; }
         // The changed tests on their own, before and after: if they pass as they were and fail as they are, that settles it.
-        if (p.testMs > 3000 * PACE && live.every((f) => TESTFILE.test(f.path))) {
+        const asked = live.filter((f) => TESTFILE.test(f.path)); // the others go along with them
+        if (p.testMs > 3000 * PACE && asked.length) {
           // If they are all new, others that should pass there show that the old code can be tested at all.
-          const edited = live.filter((f) => f.status !== 'A').map((f) => f.oldPath), was = edited.length ? edited : namesakes([...src, ...removedSrc].map((f) => f.oldPath ?? f.path), git(B, 'ls-files', '--', p.dir).split('\n').filter((f) => isTest(f) && projectDirFor(B, f) === p.dir));
+          const edited = asked.filter((f) => f.status !== 'A').map((f) => f.oldPath), was = edited.length ? edited : namesakes([...src, ...removedSrc].map((f) => f.oldPath ?? f.path), git(B, 'ls-files', '--', p.dir).split('\n').filter((f) => isTest(f) && testedBy(B, f) === p.dir));
           const one = was.length && quickTests(bp, was.map((f) => inside(p, f)), text(B, p));
           if (one && (await run(B, p.dir, one)).ok) {
             for (const f of live) { put(B, f.path, show(repo, head, f.path)); if (f.oldPath !== f.path) rmSync(join(B, f.oldPath), { force: true }); }
-            const two = quickTests(bp, live.map((f) => inside(p, f.path)), text(B, p)), r = two && await run(B, p.dir, two, Math.max(60_000, p.testMs * 4)); fresh();
+            const two = quickTests(bp, asked.map((f) => inside(p, f.path)), text(B, p)), r = two && await run(B, p.dir, two, Math.max(60_000, p.testMs * 4)); fresh();
             if (r && !r.ok) { res.push(failed(r)); continue; }
           }
         }
@@ -344,12 +377,12 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
         } finally { writeFileSync(file, orig); }
       };
       for (const p of projects) {
-        const queue = chosen.filter((x) => projectDirFor(H, x.path) === p.dir); if (!queue.length) continue;
+        const queue = chosen.filter((x) => testedBy(H, x.path) === p.dir); if (!queue.length) continue;
         if (p.quick === undefined) p.quick = await soonest(p);
-        const share = (list, full, go = () => true) => Promise.all((p.roots ?? [H]).map(async (root) => { while (list.length && Date.now() <= end && go()) await one(p, list.shift(), root, full); }));
+        const share = (list, full, go = () => true) => Promise.all((full && p.alone ? [H] : p.roots ?? [H]).map(async (root) => { while (list.length && Date.now() <= end && go()) await one(p, list.shift(), root, full); }));
         const sofar = killed.length; await share(queue, false);
         // Once enough has been caught, the rest of a slow suite cannot change the answer, and the report says it was not asked.
-        const slow = later.length * p.testMs / (p.roots?.length ?? 1) > 20_000 * PACE, open = later.filter((x) => !x.old && !x.elsewhere).length, first = killed.length - sofar;
+        const slow = later.length * p.testMs / (p.alone ? 1 : p.roots?.length ?? 1) > 20_000 * PACE, open = later.filter((x) => !x.old && !x.elsewhere).length, first = killed.length - sofar;
         const settled = () => slow && first > 0 && !queue.length && killed.length - sofar >= C.mutationScore * (first + open);
         later.sort((a, b) => !!a.old - !!b.old || chosen.indexOf(a) - chosen.indexOf(b));
         await share(later, true, () => !settled());
@@ -383,7 +416,8 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       if (p.kind === 'go') return !p.mutationTest || (await run(root, p.dir, 'go build ./... && go test -run XXX_NONE ./...')).ok;
       if (p.kind === 'python') return (await sh(`python3 -c "import ast,sys;ast.parse(open(sys.argv[1]).read())" ${quote(join(root, path))}`)).ok;
       if (/\.[cm]?js$/.test(path)) return (await sh(`node --check ${quote(join(root, path))}`)).ok;
-      const js = `let t;try{t=require(require.resolve('typescript',{paths:[process.argv[1]]}))}catch{process.exit(0)}const f=process.argv[2];const r=t.transpileModule(require('fs').readFileSync(f,'utf8'),{fileName:f,reportDiagnostics:true,compilerOptions:{jsx:1}});process.exit(r.diagnostics.length?1:0)`;
+      // TypeScript 7 no longer comes with a parser to call, so Node's own is used where it can read the file.
+      const js = `const fs=require('fs'),f=process.argv[2],s=fs.readFileSync(f,'utf8');let t;try{t=require(require.resolve('typescript',{paths:[process.argv[1]]}))}catch{}if(t&&t.transpileModule)process.exit(t.transpileModule(s,{fileName:f,reportDiagnostics:true,compilerOptions:{jsx:1}}).diagnostics.length?1:0);const strip=require('module').stripTypeScriptTypes;if(!t||!strip||!/\\.[cm]?ts$/.test(f))process.exit(0);try{strip(s)}catch(e){process.exit(e.code==='ERR_INVALID_TYPESCRIPT_SYNTAX'?1:0)}`;
       return (await sh(`node -e ${quote(js)} ${quote(join(root, p.dir))} ${quote(join(root, path))}`)).ok;
     }
 
