@@ -62,7 +62,9 @@ export function managers(root, dir = '.') {
   if (!m || has(m[1]) && (m[1] !== 'yarn' || m[2] === '1')) return '';
   if (shims === undefined) {
     shims = '';
-    if (has('corepack')) try { const d = folder('watertight-bin-'); execFileSync('corepack', ['enable', '--install-directory', d], { stdio: 'ignore' }); shims = d; process.on('exit', () => rmSync(d, { recursive: true, force: true })); } catch { /* no Corepack to ask */ }
+    // Node stopped bringing Corepack along with version 25.
+    const [cmd, ...pre] = has('corepack') ? ['corepack'] : ['npx', '--yes', 'corepack@0.37.0'];
+    try { const d = folder('watertight-bin-'); execFileSync(cmd, [...pre, 'enable', '--install-directory', d], { stdio: 'ignore' }); shims = d; process.on('exit', () => rmSync(d, { recursive: true, force: true })); } catch { /* no Corepack to ask */ }
   }
   return shims;
 }
