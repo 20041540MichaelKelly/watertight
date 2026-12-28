@@ -309,6 +309,11 @@ test('a suite that minds company is run one at a time, and not called flaky', as
   const r = await slowly({ ...BASE, 'watertight.config.json': '{"projects":{".":{"mutationTest":"node --test fee.test.js"}}}', 'other.test.js': alone }, { 'fee.js': FEE, 'fee.test.js': GOOD });
   assert.equal(r.verdict, 'approval', JSON.stringify(r.gates, null, 1)); assert.equal(r.g.tests.status, 'pass'); assert.equal(r.g.mutation.stats.survived, 0); assert.ok(runs() >= 5);
 });
+test('in a slow suite, a new test with a name of its own does not mean running everything on the old code', async () => {
+  runs(); const { 'fee.test.js': _, ...rest } = BASE, base = { ...rest, 'watertight.config.json': '{}', 'aa.test.js': t('assert.ok(fee(1));'), 'bb.test.js': t('assert.ok(fee(2));'), 'other.test.js': other(WAIT) };
+  const r = await slowly(base, { 'fee.js': FEE, 'charge.test.js': GOOD }), n = runs();
+  assert.equal(r.g.failtopass.status, 'pass', JSON.stringify(r.g.failtopass)); assert.match(r.g.failtopass.summary, /fail on the old code and pass on the new/); assert.ok(n <= 2, `the slow test ran ${n} times`);
+});
 test('in a slow suite, a new test that fails now and then is still caught', async () => {
   runs(); const n = join(tmpdir(), `wt-now-${process.pid}`); rmSync(n, { force: true });
   const moody = GOOD.replace("import test from 'node:test';", `import test from 'node:test';\nimport { appendFileSync, readFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(n)}, 'x');\ntest('moody', () => { const k = readFileSync(${JSON.stringify(n)}, 'utf8').length; assert.ok(k < 3 || k % 2 === 0); });`);

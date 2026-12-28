@@ -303,6 +303,11 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
 
     // 3. The tests know about this change: they must fail when only the code is taken away.
     await failToPass();
+    // Tests of the same thing, or else two that live beside the new ones: if those pass on the old code, it can be tested.
+    function control(p, asked) {
+      const there = git(B, 'ls-files', '--', p.dir).split('\n').filter((f) => TESTFILE.test(f) && testedBy(B, f) === p.dir), same = namesakes([...src, ...removedSrc].map((f) => f.oldPath ?? f.path), there);
+      return same.length ? same : there.filter((f) => dirname(f) === dirname(asked[0].path)).slice(0, 2);
+    }
     async function failToPass() {
       const id = 'failtopass', title = 'New tests fail without the change';
       if (intent === 'refactor') return gate(id, title, 'none', 'judged as a refactor');
@@ -325,7 +330,7 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
         const asked = live.filter((f) => TESTFILE.test(f.path)); // the others go along with them
         if (p.testMs > 3000 * PACE && asked.length) {
           // If they are all new, others that should pass there show that the old code can be tested at all.
-          const edited = asked.filter((f) => f.status !== 'A').map((f) => f.oldPath), was = edited.length ? edited : namesakes([...src, ...removedSrc].map((f) => f.oldPath ?? f.path), git(B, 'ls-files', '--', p.dir).split('\n').filter((f) => isTest(f) && testedBy(B, f) === p.dir));
+          const edited = asked.filter((f) => f.status !== 'A').map((f) => f.oldPath), was = edited.length ? edited : control(p, asked);
           const one = was.length && quickTests(bp, was.map((f) => inside(p, f)), text(B, p));
           if (one && (await run(B, p.dir, one)).ok) {
             for (const f of live) { put(B, f.path, show(repo, head, f.path)); if (f.oldPath !== f.path) rmSync(join(B, f.oldPath), { force: true }); }
