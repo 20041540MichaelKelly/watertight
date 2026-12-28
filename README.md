@@ -31,7 +31,7 @@ A pass means the evidence held. It does not mean there is no bug.
 A suite that takes more than a few seconds is run in full only where that can change the answer:
 
 - The tests nearest to the change are asked first. If enough of the deliberate breakages are caught by them, the rest of the suite is not asked about the few that were not, and the report says so.
-- Several runs go at once, each in its own copy, if the whole suite has just shown that it passes that way. If it does not, everything runs one at a time, and that is not held against the change.
+- Several runs go at once, each in its own copy, if the whole suite has just shown that it passes that way. If it does not, everything runs one at a time, and that is not held against the change. In a suite that takes over a minute, only the nearest tests are shared out like this.
 
 ## Try it
 
