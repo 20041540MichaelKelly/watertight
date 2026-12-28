@@ -249,3 +249,35 @@ test('screens: a visual change is pictured, described and needs approval', { ski
   const page = await pr(b(4333), { 's.js': server('{ a: 1 }', '<h1>Shop</h1><button>Buy</button><i>x</i>') }, { outDir, spec: spec('page / shows "Sold out"\npage / hides "Buy"') });
   assert.equal(page.g.spec.failures.length, 2);
 });
+
+// Slow suites are given shortcuts. WATERTIGHT_PACE=0 calls every suite slow, so these run in a process of their own.
+const slowly = async (base, change) => {
+  const repo = mkdtempSync(join(tmpdir(), 'wt-slow-')); made.push(repo);
+  const g = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: repo, stdio: 'pipe' }).toString();
+  const put = (fs, m) => { for (const [p, c] of Object.entries(fs)) writeFileSync(join(repo, p), c); g('add', '-A'); g('commit', '-qm', m); };
+  g('init', '-qb', 'main'); put(base, 'a'); g('checkout', '-qb', 'pr'); put(change, 'b');
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', `const { prove } = await import(${JSON.stringify(new URL('../src/gates.mjs', import.meta.url).href)}); console.log(JSON.stringify(await prove({ repo: ${JSON.stringify(repo)}, base: 'main' })));`], { env: { ...process.env, WATERTIGHT_PACE: '0', NODE_TEST_CONTEXT: '' } }).toString(), r = JSON.parse(out);
+  assert.equal(g('status', '--porcelain'), ''); assert.equal(g('worktree', 'list').trim().split('\n').length, 1);
+  return { ...r, g: Object.fromEntries(r.gates.map((x) => [x.id, x])) };
+};
+const LOG = join(tmpdir(), `wt-runs-${process.pid}`), other = (body) => `import test from 'node:test';\nimport { appendFileSync } from 'node:fs';\nimport net from 'node:net';\ntest('other', async () => { appendFileSync(${JSON.stringify(LOG)}, 'x'); ${body} });\n`, WAIT = 'await new Promise((r) => setTimeout(r, 900));';
+const runs = () => { let n = 0; try { n = readFileSync(LOG, 'utf8').length; } catch { /* none */ } rmSync(LOG, { force: true }); return n; };
+test('a slow suite is run in full only where that can change the answer', async () => {
+  runs(); const base = { ...BASE, 'watertight.config.json': '{}', 'other.test.js': other(WAIT) };
+  const r = await slowly(base, { 'fee.js': FEE, 'fee.test.js': GOOD });
+  assert.equal(r.verdict, 'approval', JSON.stringify(r.gates, null, 1)); assert.equal(r.g.mutation.stats.survived, 0); assert.match(r.g.failtopass.summary, /fail on the old code and pass on the new/);
+  const n = runs(); assert.ok(n >= 3 && n <= 5, `the slow test ran ${n} times`);
+  // One thing slips past the nearest tests. Enough was caught, so the rest is not asked, and the report says so.
+  const five = 'export const fee = (n) => {\n  let x = n * 2;\n  if (n > 100) x = x - 10;\n  if (n > 200) x = x + 7;\n  if (n > 5000) x = x + 1;\n  return x;\n};\n';
+  const near = await slowly(base, { 'fee.js': five, 'fee.test.js': t('assert.equal(fee(5), 10); assert.equal(fee(100), 200); assert.equal(fee(101), 192); assert.equal(fee(200), 390); assert.equal(fee(201), 399); assert.equal(fee(5001), 10000);') });
+  assert.equal(near.g.mutation.status, 'warn', JSON.stringify(near.g.mutation)); assert.match(near.g.mutation.warnings[0].what, /^The tests nearest to it still pass/); assert.ok(near.notChecked.some((x) => /rest of the suite notices a breakage/.test(x)), JSON.stringify(near.notChecked)); assert.ok(runs() <= 5);
+  // Not enough was caught, so the whole suite is asked before anything is said.
+  const weak = await slowly(base, { 'fee.js': FEE, 'fee.test.js': t('assert.equal(fee(5), 5); assert.ok(fee(101) < 101);') });
+  assert.equal(weak.g.mutation.status, 'fail', JSON.stringify(weak.g.mutation)); assert.match(weak.g.mutation.failures[0].what, /^Tests still pass/); const m = runs(); assert.equal(m, 3 + weak.g.mutation.stats.survived, `it ran ${m} times`);
+});
+test('a suite that minds company is run one at a time, and not called flaky', async () => {
+  runs(); const port = 20000 + (process.pid % 20000);
+  const alone = other(`const s = net.createServer(); await new Promise((ok, no) => s.once('error', no).listen(${port}, '127.0.0.1', ok)); ${WAIT} s.close();`);
+  const r = await slowly({ ...BASE, 'watertight.config.json': '{}', 'other.test.js': alone }, { 'fee.js': FEE, 'fee.test.js': GOOD });
+  assert.equal(r.verdict, 'approval', JSON.stringify(r.gates, null, 1)); assert.equal(r.g.tests.status, 'pass'); assert.equal(r.g.mutation.stats.survived, 0); assert.ok(runs() >= 5);
+});

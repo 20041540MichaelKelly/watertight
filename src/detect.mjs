@@ -61,6 +61,30 @@ function named(toml, name) {
   return dotted.concat(section(toml, name).map((l) => /^\s*["']?(dev|tests?|testing)["']?\s*=\s*\[/.exec(l)?.[1]).filter(Boolean));
 }
 
+const TAKES = /^(-c|-r|--(config|project|projects|root|dir|environment|env|pool|mode|import|require|loader|conditions|setupFiles|globals|rootDir|preset))$/;
+/**
+ * The part of a test script that runs the tests, as { name, cmd }, ready for file names to be added. Scripts often lint
+ * and check types first, or call each other. Asking a few test files one thing needs none of that.
+ */
+export function runner(script, scripts = {}, deep = 0) {
+  for (const part of (script ?? '').split(/\s*(?:&&|;)\s*/)) {
+    const words = part.trim().split(/\s+/), front = [];
+    while (/^\w+=/.test(words[0]) || words[0] === 'cross-env') { const w = words.shift(); if (w !== 'cross-env') front.push(w); }
+    const by = /^(npm|pnpm|yarn|bun|npx|bunx)$/.test(words[0]) ? words.shift() : null;
+    if (by) while (/^(run|exec|-s|--silent|--no-install|--)$/.test(words[0])) words.shift();
+    if (by && scripts[words[0]] && deep < 3) { const r = runner(scripts[words[0]], scripts, deep + 1); if (r) return { ...r, cmd: [...front, r.cmd].join(' ') }; continue; }
+    const flags = (ws, drop) => { const out = []; for (let i = 0; i < ws.length; i++) if (ws[i][0] === '-' && !drop.test(ws[i])) { out.push(ws[i]); if (TAKES.test(ws[i]) && ws[i + 1]) out.push(ws[++i]); } return out; };
+    const [first, ...rest] = words, tell = (name, ...cmd) => ({ name, cmd: [...front, ...cmd].join(' ') });
+    if (first === 'vitest') return tell('vitest', 'vitest run', ...flags(rest, /^--(run|watch|typecheck|coverage|ui)\b|^-w$/));
+    if (first === 'jest') return tell('jest', 'jest', ...flags(rest, /^--(watch|coverage)|^--findRelatedTests/));
+    if (first === 'node') {
+      const i = rest.findIndex((w) => /(^|\/)jest(\.js)?$/.test(w)); if (i >= 0) return tell('jest', 'node', ...rest.slice(0, i + 1), ...flags(rest.slice(i + 1), /^--(watch|coverage)/));
+      if (rest.includes('--test')) return tell('node', 'node', ...flags(rest, /^--(watch|experimental-test-coverage|test-coverage)/));
+    }
+  }
+  return null;
+}
+
 // Commands for one project directory, read from the tree at `root`.
 export function detectProject(root, dir) {
   const has = (f) => existsSync(join(root, dir, f));
@@ -78,7 +102,7 @@ export function detectProject(root, dir) {
     const map = { lint: pick('lint'), typecheck: pick('typecheck', 'type-check', 'tsc', 'check-types'), build: pick('build'), test: pick('test:ci', 'test:unit', 'test'), e2e: pick('test:e2e', 'e2e') };
     for (const [k, n] of Object.entries(map)) if (n) p.commands[k] = `npm run -s ${n}`;
     if (/no test specified/.test(s[map.test] ?? '')) delete p.commands.test;
-    p.script = s[map.test];
+    p.runner = runner(s[map.test], s);
     if (!map.typecheck && has('tsconfig.json') && deps.typescript) p.commands.typecheck = 'npx --no-install tsc --noEmit';
   } else if (has('go.mod')) {
     p.kind = 'go';
@@ -129,5 +153,5 @@ export function applyOverrides(p, config) {
   if (!o) return p;
   const commands = { ...p.commands, ...o.commands };
   for (const k of Object.keys(commands)) if (!commands[k]) delete commands[k];
-  return { ...p, commands, install: o.install === false ? null : o.install ? { dir: p.dir, cmd: o.install } : p.install, mutationTest: o.mutationTest };
+  return { ...p, commands, ...(o.commands?.test ? { runner: runner(o.commands.test) } : {}), install: o.install === false ? null : o.install ? { dir: p.dir, cmd: o.install } : p.install, mutationTest: o.mutationTest };
 }

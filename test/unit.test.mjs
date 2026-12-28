@@ -6,8 +6,8 @@ import { test } from 'node:test';
 import { candidates, grid } from '../src/behaviour.mjs';
 import { apply, bare, elsewhere, generate, mask, newNames, pick } from '../src/mutate.mjs';
 import { integrity } from '../src/integrity.mjs';
-import { detectProject, poetryTests, isSource, isTest, isUi, loadConfig } from '../src/detect.mjs';
-import { failing, fresh, holds, quickTests } from '../src/gates.mjs';
+import { detectProject, poetryTests, runner, isSource, isTest, isUi, loadConfig } from '../src/detect.mjs';
+import { failing, fresh, holds, namesakes, quickTests } from '../src/gates.mjs';
 import { managers } from '../src/exec.mjs';
 import { parseHunks } from '../src/git.mjs';
 import { annotations, markdown } from '../src/report.mjs';
@@ -134,10 +134,22 @@ test('a run is as good as the one before it if only the same tests fail', () => 
   assert.equal(failing('not ok 3 - a\nok 4 - b\n').size, 1);
 });
 test('the tests a change touches can be run by themselves, where the way to ask is known', () => {
-  const go = { kind: 'go', commands: { test: 'go test ./...' } }, node = (script) => ({ kind: 'node', script, commands: { test: 'npm run -s test' } });
+  const go = { kind: 'go', commands: { test: 'go test ./...' } }, node = (script, dir = '.') => ({ dir, kind: 'node', runner: runner(script), commands: { test: 'npm run -s test' } }), own = 'export PATH="$PWD/./node_modules/.bin:$PATH"; ';
   assert.equal(quickTests(go, ['a/x_test.go'], () => 'func TestA(t *testing.T) {}\nfunc TestB(t *testing.T) {}\nfunc help() {}'), "go test -run '^(TestA|TestB)$' './a'");
   assert.equal(quickTests({ kind: 'python', commands: { test: 'python3 -m pytest -q' } }, ['tests/test_a.py'], () => ''), "python3 -m pytest -q 'tests/test_a.py'");
-  assert.equal(quickTests(node('vitest'), ['a.test.ts'], () => ''), "npx --no-install vitest run 'a.test.ts'"); assert.equal(quickTests(node('xo && ava'), ['test.js'], () => ''), null); assert.equal(quickTests(go, [], () => ''), null);
+  assert.equal(quickTests(node('vitest'), ['a.test.ts'], () => ''), own + "vitest run 'a.test.ts'"); assert.equal(quickTests(node('xo && ava'), ['test.js'], () => ''), null); assert.equal(quickTests(go, [], () => ''), null);
+  assert.match(quickTests(node('jest', 'packages/a'), ['a.test.ts'], () => ''), /^export PATH="\$PWD\/\.\/node_modules\/\.bin:\$PWD\/\.\.\/node_modules\/\.bin:\$PWD\/\.\.\/\.\.\/node_modules\/\.bin:\$PATH"; jest 'a\.test\.ts'$/);
+  // With no test to name, the ones that load what changed.
+  assert.equal(quickTests(node('vitest run'), [], () => '', ['src/a.ts']), own + "vitest related --run 'src/a.ts'"); assert.equal(quickTests(node('jest -i'), [], () => '', ['a.js']), own + "jest -i --findRelatedTests 'a.js'");
+  assert.equal(quickTests(node('node --test'), [], () => '', ['a.js']), null); assert.equal(quickTests(go, [], () => '', ['b/x.go']), "go test './b'");
+});
+test('the runner is found behind linters, other scripts and settings', () => {
+  const cmd = (...a) => runner(...a)?.cmd;
+  assert.equal(cmd('pnpm lint && vitest run --typecheck', { lint: 'eslint .' }), 'vitest run'); assert.equal(cmd('yarn lint && yarn testonly', { lint: 'eslint .', testonly: 'vitest run --project sync --coverage' }), 'vitest run --project sync');
+  assert.equal(cmd('cross-env NODE_ENV=test jest --config j.json src --coverage'), 'NODE_ENV=test jest --config j.json'); assert.equal(cmd('TZ=UTC npm run -s unit', { unit: 'A=1 npx jest' }), 'TZ=UTC A=1 jest');
+  assert.equal(cmd('node --experimental-vm-modules node_modules/jest/bin/jest.js src'), 'node --experimental-vm-modules node_modules/jest/bin/jest.js'); assert.equal(cmd('node --import tsx --test test/*.test.ts'), 'node --import tsx --test');
+  for (const s of ['mocha test', 'npm run test', 'echo vitest', '', undefined]) assert.equal(runner(s, { test: s }), null);
+  assert.deepEqual(namesakes(['src/attr/_make.py', 'lib/Url.ts'], ['tests/test_make.py', 'tests/test_x.py', 'test/url.spec.ts', 'test/url-parse.test.ts', 'make_test.go']), ['tests/test_make.py', 'test/url.spec.ts', 'make_test.go']);
 });
 test('only new complaints count: moved lines, times and downloads do not', () => {
   const was = 'go: downloading x v1\n/w/base/a.js:3:1 unused b\nFound 1 error.\n1.23s';
