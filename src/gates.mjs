@@ -185,10 +185,10 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
      * against the change: the copies are left alone, and everything runs one at a time.
      */
     async function together(p) {
-      const n = planned.chosen.filter((x) => projectDirFor(H, x.path) === p.dir).length, many = Math.min(4, Math.max(2, availableParallelism()), n);
+      const n = planned.chosen.filter((x) => projectDirFor(H, x.path) === p.dir).length, many = Math.min(4, Math.max(2, availableParallelism()), Math.max(2, n));
       p.quick = await soonest(p);
       // Two more runs of the whole suite are due if it passed, and copies take a while to set up.
-      if (many < 2 || n * (p.quick?.ms ?? p.testMs) + (p.before ? 0 : 2 * p.testMs) < 40_000 * PACE) return [];
+      if (n * (p.quick?.ms ?? p.testMs) + (p.before ? 0 : 2 * p.testMs) < 40_000 * PACE) return [];
       const made = await Promise.all(Array.from({ length: many - 1 }, async (_, i) => {
         const root = join(tmp, `copy${i + 1}`);
         if (!existsSync(root)) git(repo, 'worktree', 'add', '--detach', root, head);
@@ -243,7 +243,9 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
         for (const f of old) { putRaw(H, base, f.oldPath); if (f.oldPath !== f.path) rmSync(join(H, f.path), { force: true }); }
         // The other tests have been run already, so the edited ones are asked on their own first.
         const cmd = p.testMs > 3000 * PACE && old.every((f) => TESTFILE.test(f.oldPath)) && quickTests(p, old.map((f) => inside(p, f.oldPath)), text(H, p)), soon = cmd && await run(H, p.dir, cmd);
-        const r = soon?.ok ? soon : await run(H, p.dir, p.commands.test);
+        // If they fail, and pass on their own on the old code, it is the new code that breaks them.
+        const alone = soon && !soon.ok && !soon.timedOut && (await before(p))?.ready && (await run(B, p.dir, cmd)).ok;
+        const r = soon?.ok || alone ? soon : await run(H, p.dir, p.commands.test);
         for (const f of old) { if (f.status === 'D' || f.oldPath !== f.path) rmSync(join(H, f.oldPath), { force: true }); if (f.status !== 'D') putRaw(H, head, f.path); }
         if (!holds(r, p.before)) { const f = old.find((x) => r.out.includes(x.path.split('/').at(-1))) ?? old[0]; items.push({ path: f.path, line: f.added[0]?.line ?? 1, what: `This PR ${f.status === 'D' ? 'deleted' : 'edited'} ${old.map((x) => '`' + x.path + '`').join(', ')}. The original version fails on the new code.`, ...(f.removed.length ? { before: f.removed[0].trim(), after: f.added[0]?.text.trim() ?? '(removed)' } : {}), output: tail(r.out, 14), fix: intent === 'refactor' ? 'A refactor should pass the tests it started with.' : 'Fix the code. If the old expectation really is out of date, a person has to say so.' }); }
       }
