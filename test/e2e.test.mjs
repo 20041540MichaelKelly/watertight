@@ -260,6 +260,7 @@ const slowly = async (base, change) => {
   assert.equal(g('status', '--porcelain'), ''); assert.equal(g('worktree', 'list').trim().split('\n').length, 1);
   return { ...r, g: Object.fromEntries(r.gates.map((x) => [x.id, x])) };
 };
+const hasGo = () => { try { execFileSync('go', ['version']); return true; } catch { return false; } };
 const LOG = join(tmpdir(), `wt-runs-${process.pid}`), other = (body) => `import test from 'node:test';\nimport { appendFileSync } from 'node:fs';\nimport net from 'node:net';\ntest('other', async () => { appendFileSync(${JSON.stringify(LOG)}, 'x'); ${body} });\n`, WAIT = 'await new Promise((r) => setTimeout(r, 900));';
 const runs = () => { let n = 0; try { n = readFileSync(LOG, 'utf8').length; } catch { /* none */ } rmSync(LOG, { force: true }); return n; };
 test('a slow suite is run in full only where that can change the answer', async () => {
@@ -274,6 +275,12 @@ test('a slow suite is run in full only where that can change the answer', async 
   // Not enough was caught, so the whole suite is asked before anything is said.
   const weak = await slowly(base, { 'fee.js': FEE, 'fee.test.js': t('assert.equal(fee(5), 5); assert.ok(fee(101) < 101);') });
   assert.equal(weak.g.mutation.status, 'fail', JSON.stringify(weak.g.mutation)); assert.match(weak.g.mutation.failures[0].what, /^Tests still pass/); const m = runs(); assert.equal(m, 3 + weak.g.mutation.stats.survived, `it ran ${m} times`);
+});
+test('a Go test that fails now and then is not hidden by a remembered pass', { skip: !hasGo() }, async () => {
+  const n = join(tmpdir(), `wt-go-${process.pid}`); rmSync(n, { force: true });
+  const go = (x) => `package m\n\nfunc Twice(n int) int {\n\treturn n ${x}\n}\n`, body = `package m\n\nimport (\n\t"os"\n\t"testing"\n)\n\nfunc TestTwice(t *testing.T) {\n\tb, _ := os.ReadFile(${JSON.stringify(n)})\n\tos.WriteFile(${JSON.stringify(n)}, append(b, 'x'), 0o644)\n\tif len(b) == 1 || Twice(3) != 6 {\n\t\tt.Fatal(len(b))\n\t}\n}\n`;
+  const r = await pr({ 'go.mod': 'module m\n\ngo 1.22\n', 'm.go': go('+ n'), 'm_test.go': body }, { 'm.go': go('* 2') }); rmSync(n, { force: true });
+  assert.equal(r.g.tests.status, 'fail', JSON.stringify(r.g.tests)); assert.match(r.g.tests.failures[0].what, /Flaky/);
 });
 test('a suite that minds company is run one at a time, and not called flaky', async () => {
   runs(); const port = 20000 + (process.pid % 20000);

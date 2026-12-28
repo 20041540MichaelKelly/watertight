@@ -164,6 +164,8 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       chosen.push(...pick(part(true), C.maxMutants - chosen.length));
       return { chosen, ignored, total: lines.reduce((n, l) => n + l.length, 0) };
     }
+    // Go remembers a pass and gives it again without running anything, which would hide a flaky test.
+    const suite = (root, p) => run(root, p.dir, p.kind === 'go' ? `export GOFLAGS="$GOFLAGS -count=1"; ${p.commands.test}` : p.commands.test);
     const inside = (p, path) => (p.dir === '.' ? path : path.slice(p.dir.length + 1)), text = (root, p) => (f) => readFileSync(join(root, p.dir, f), 'utf8');
     // The tests likeliest to notice a change: the ones that came with it, and the ones named after what it touches.
     async function soonest(p) {
@@ -195,7 +197,7 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       }));
       const roots = [H, ...made.filter(Boolean)]; if (roots.length < 2) return [];
       for (const root of roots) if (kept.length) git(root, 'checkout', '-q', '--force', head, '--', ...kept);
-      const rs = await Promise.all(roots.map((root) => run(root, p.dir, p.commands.test))), soon = p.quick ? await Promise.all(roots.map((root) => run(root, p.dir, p.quick.cmd))) : [];
+      const rs = await Promise.all(roots.map((root) => suite(root, p))), soon = p.quick ? await Promise.all(roots.map((root) => run(root, p.dir, p.quick.cmd))) : [];
       if (![...rs, ...soon].every((r) => holds(r, p.before))) return [];
       p.roots = roots; p.testMs = Math.max(p.testMs, ...rs.map((r) => r.ms));
       return rs;
@@ -207,9 +209,9 @@ export async function prove({ repo, base: baseRef, head: headRef = 'HEAD', inten
       const code = src.some((f) => projectDirFor(H, f.path) === p.dir);
       if (!p.ready) { green = false; continue; }
       if (!p.commands.test) { if (code) { green = false; tf.push({ what: `\`${p.dir}\` has no test command, so nothing here can be proven.`, fix: 'Add a `test` script, or set one in watertight.config.json.' }); } continue; }
-      const rs = [await run(H, p.dir, p.commands.test)]; p.testMs = rs[0].ms;
+      const rs = [await suite(H, p)]; p.testMs = rs[0].ms;
       if (rs[0].ok) rs.push(...await together(p));
-      while (rs.length < C.repeat && (rs[0].ok || rs.length < 2)) rs.push(await run(H, p.dir, p.commands.test));
+      while (rs.length < C.repeat && (rs[0].ok || rs.length < 2)) rs.push(await suite(H, p));
       const ok = rs.filter((r) => r.ok).length; p.testMs = Math.max(p.testMs, ...rs.map((r) => r.ms)); p.green = ok === rs.length;
       trows.push({ label: at(p, p.commands.test), ok: p.green, ms: p.testMs, note: `${ok}/${rs.length} runs passed` });
       if (!p.green) { const sofar = green; green = false; const r = rs.find((x) => !x.ok), bp = ok || r.timedOut ? null : await before(p);
